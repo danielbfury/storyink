@@ -61,14 +61,14 @@
     "typescript": "5.9.3"
   },
   "license": "MIT",
-  "author": "grenaad",
+  "author": "danielbfury",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/grenaad/storyink.git"
+    "url": "git+https://github.com/danielbfury/storyink.git"
   },
-  "homepage": "https://github.com/grenaad/storyink#readme",
+  "homepage": "https://github.com/danielbfury/storyink#readme",
   "bugs": {
-    "url": "https://github.com/grenaad/storyink/issues"
+    "url": "https://github.com/danielbfury/storyink/issues"
   },
   "keywords": [
     "diagram",

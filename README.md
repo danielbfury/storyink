@@ -11,8 +11,8 @@ and PR comments too.
 One package, four ways to use it: library, CLI, OpenCode plugin, and a skill for other agents.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/grenaad/storyink/main/docs/gallery/checkout-recovery.architecture.animated.dark.svg">
-  <img alt="Checkout recovery: an on-call agent triages a 5xx spike, runs a diagnosis script and shifts traffic to a healthy pool (animated)" src="https://raw.githubusercontent.com/grenaad/storyink/main/docs/gallery/checkout-recovery.architecture.animated.light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/danielbfury/storyink/main/docs/gallery/checkout-recovery.architecture.animated.dark.svg">
+  <img alt="Checkout recovery: an on-call agent triages a 5xx spike, runs a diagnosis script and shifts traffic to a healthy pool (animated)" src="https://raw.githubusercontent.com/danielbfury/storyink/main/docs/gallery/checkout-recovery.architecture.animated.light.svg">
 </picture>
 
 **Checkout recovery** ([spec](examples/checkout-recovery.architecture.json)): a pager row types in,
@@ -22,8 +22,8 @@ program is swapped for a traffic shift: the wire to `pool-a` is retired, stagger
 to `pool-b`, and a verification query closes the incident with a check. One JSON file, ~20 s.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/grenaad/storyink@main/docs/gallery/oauth.sequence.animated.dark.svg">
-  <img alt="OAuth sequence, animated story" src="https://cdn.jsdelivr.net/gh/grenaad/storyink@main/docs/gallery/oauth.sequence.animated.light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/danielbfury/storyink@main/docs/gallery/oauth.sequence.animated.dark.svg">
+  <img alt="OAuth sequence, animated story" src="https://cdn.jsdelivr.net/gh/danielbfury/storyink@main/docs/gallery/oauth.sequence.animated.light.svg">
 </picture>
 
 *Animated SVGs (SMIL, no script): they play inside a plain `<img>`, so in a README or a PR
@@ -1433,5 +1433,5 @@ exported as CSS variables.
 
 ## License
 
-MIT © 2026 grenaad. The bundled font and libraries are listed in
+MIT © 2026 danielbfury. The bundled font and libraries are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
