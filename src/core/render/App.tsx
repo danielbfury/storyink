@@ -8,6 +8,7 @@ import type { Scene } from "../scene.ts"
 import { Hud, HudLine } from "./Hud.tsx"
 import { Diagram } from "./Diagram.tsx"
 import { textWidth } from "../layout/measure.ts"
+import { CameraSpring } from "../story/spring.ts"
 import { CAMERA, cameraAt, cameraAtEnd, fitCamera, followStep, readableScale, stepAt, stepFocus, type Camera, type Viewport } from "../story/camera.ts"
 import { actEndTime, beatStops, steppedTime, storyState } from "../story/state.ts"
 import { recompilePace } from "../story/compile.ts"
@@ -58,6 +59,8 @@ export interface HashParams {
   pace?: number
   /** `#camera=follow|fit`: follow the story (also places a `#t=` frame) or keep the whole diagram in view. */
   camera?: "follow" | "fit"
+  /** `#transition=spring|continuous`: the live follow camera's transition (overrides `story.cameraTransition`). */
+  transition?: "spring" | "continuous"
   /** `#drawer=<id>`: open the change drawer on an element (or a file path) on load. */
   drawer?: string
   /** `#rail=0|1`: hide / show the narration rail (`rail=1` also shows it under `#chrome=0`). */
@@ -109,6 +112,7 @@ export function parseHash(hash: string): HashParams {
     ...(motion === "full" || motion === "reduced" ? { motion } : {}),
     ...(p.get("static") === "1" ? { still: true } : {}),
     ...(p.get("camera") === "follow" || p.get("camera") === "fit" ? { camera: p.get("camera") as "follow" | "fit" } : {}),
+    ...(p.get("transition") === "spring" || p.get("transition") === "continuous" ? { transition: p.get("transition") as "spring" | "continuous" } : {}),
     ...(p.get("pace") !== null && p.get("pace") !== "" && paceOk(Number(p.get("pace"))) ? { pace: Number(p.get("pace")) } : {}),
     ...(Number(p.get("cols")) >= 1 ? { cols: Math.min(12, Math.floor(Number(p.get("cols")))) } : {}),
     ...(/^\d+-\d+$/.test(p.get("range") ?? "") ? { range: p.get("range")!.split("-").map(Number) as [number, number] } : {}),
@@ -328,9 +332,53 @@ export function App({ scene, hooks, embedded }: AppProps & { hooks?: ViewerHooks
     return { w: el.clientWidth, h: el.clientHeight, bottom: hash.chrome ? 56 : 0 }
   }, [hash.chrome])
 
+  /** Live camera transition: "continuous" retargets one analytic spring (position + velocity carry over). */
+  const continuous = (hash.transition ?? tl?.cameraTransition) === "continuous"
+  /** The running continuous camera spring (presentation only; never read by frames or snapshots). */
+  const spr = useRef<{ s: CameraSpring; raf: number } | null>(null)
+  /** Stop the continuous spring where it is: position kept, velocity intentionally dropped. */
+  const halt = useCallback(() => {
+    if (spr.current) cancelAnimationFrame(spr.current.raf)
+    spr.current = null
+    k.stop()
+    x.stop()
+    y.stop()
+  }, [k, x, y])
+  const springNow = () => performance.now() / 1000
+  useEffect(() => () => {
+    if (spr.current) cancelAnimationFrame(spr.current.raf)
+  }, [])
+
   const moveTo = useCallback(
     (c: Camera, anim: boolean) => {
       goal.current = c
+      if (anim && continuous) {
+        k.stop()
+        x.stop()
+        y.stop()
+        const t = springNow()
+        // Mid-flight: the spring itself knows the exact sampled position and velocity at t.
+        // From rest (or after a halt): start at the displayed camera with zero velocity.
+        const cur = spr.current ?? { s: new CameraSpring({ k: k.get(), x: x.get(), y: y.get() }, CAMERA.spring.visualDuration), raf: 0 }
+        cur.s.retarget(c, t)
+        cancelAnimationFrame(cur.raf)
+        spr.current = cur
+        const tick = () => {
+          if (spr.current !== cur) return
+          const r = cur.s.sample(springNow())
+          k.set(r.pos.k)
+          x.set(r.pos.x)
+          y.set(r.pos.y)
+          if (r.done) spr.current = null
+          else cur.raf = requestAnimationFrame(tick)
+        }
+        cur.raf = requestAnimationFrame(tick)
+        return
+      }
+      if (spr.current) {
+        cancelAnimationFrame(spr.current.raf)
+        spr.current = null
+      }
       if (anim) {
         animate(k, c.k, CAMERA.spring)
         animate(x, c.x, CAMERA.spring)
@@ -344,13 +392,14 @@ export function App({ scene, hooks, embedded }: AppProps & { hooks?: ViewerHooks
         y.set(c.y)
       }
     },
-    [k, x, y],
+    [k, x, y, continuous],
   )
 
   const fit = useCallback(
     (anim: boolean) => {
       const el = stage.current
       if (!el) return
+      halt()
       // Snap to whole pixels / 1/64 scale steps so repeated captures rasterize identically.
       // Page figures keep the diagram clear of the transport / toolbar strip.
       const c = fitCamera(vb, { w: el.clientWidth, h: el.clientHeight - (embedded && hash.chrome && !expandedRef.current ? 56 : 0) })
@@ -366,13 +415,15 @@ export function App({ scene, hooks, embedded }: AppProps & { hooks?: ViewerHooks
         y.set(c.y)
       }
     },
-    [vb, k, x, y, hash.chrome],
+    [vb, k, x, y, hash.chrome, halt],
   )
 
   const zoomAt = useCallback(
     (factor: number, cx?: number, cy?: number, anim = false) => {
       const el = stage.current
       if (!el) return
+      // The reader's own zoom: from the displayed camera, at rest (the follow spring stops).
+      halt()
       const px = cx ?? el.clientWidth / 2
       const py = cy ?? el.clientHeight / 2
       // From the goal, so quick repeated clicks compound instead of reading a mid-spring value.
@@ -391,7 +442,7 @@ export function App({ scene, hooks, embedded }: AppProps & { hooks?: ViewerHooks
         y.set(c.y)
       }
     },
-    [k, x, y],
+    [k, x, y, halt],
   )
 
   // Hash + theme bootstrap (after hydration so server and client markup match).
@@ -462,7 +513,7 @@ export function App({ scene, hooks, embedded }: AppProps & { hooks?: ViewerHooks
     api.openDrawer = (id: string) => drawerRef.current.open(String(id))
     api.closeDrawer = () => drawerRef.current.close()
     api.drawer = () => drawerRef.current.get()
-    api.setTime = (x: number | "end") => storyRef.current?.seek(x === "end" ? (tl?.duration ?? 0) : Number(x))
+    api.setTime = (x: number | "end") => (haltRef.current(), storyRef.current?.seek(x === "end" ? (tl?.duration ?? 0) : Number(x)))
     api.play = () => storyRef.current?.play()
     api.pause = () => storyRef.current?.pause()
     api.replay = () => storyRef.current?.replay()
@@ -568,9 +619,7 @@ export function App({ scene, hooks, embedded }: AppProps & { hooks?: ViewerHooks
 
   // A manual pan suspends follow for the current step.
   onPanStart.current = () => {
-    k.stop()
-    x.stop()
-    y.stop()
+    halt()
     if (story && tl) suspended.current = stepAt(tl, story.t)
   }
 
@@ -765,8 +814,15 @@ export function App({ scene, hooks, embedded }: AppProps & { hooks?: ViewerHooks
   }
   const fitClickRef = useRef(fitClick)
   fitClickRef.current = fitClick
+  const haltRef = useRef(halt)
+  haltRef.current = halt
   const cameraRef = useRef<() => Record<string, unknown>>(() => ({}))
   cameraRef.current = () => ({
+    transition: continuous ? "continuous" : "spring",
+    /** Motion's frame-estimated velocity of the displayed camera (units / s), either transition. */
+    velocity: { k: k.getVelocity(), x: x.getVelocity(), y: y.getVelocity() },
+    /** Continuous spring only: the analytic sample at this instant (else null). */
+    spring: spr.current ? (({ pos, vel, done }) => ({ pos, vel, done, t: springNow() }))(spr.current.s.sample(springNow())) : null,
     mode: follow ? "follow" : "fit",
     follow,
     k: k.get(),
@@ -780,7 +836,7 @@ export function App({ scene, hooks, embedded }: AppProps & { hooks?: ViewerHooks
     viewport: viewport() ?? null,
   })
   /** The transport's scrubber is a reader seek: follow reacts to it. */
-  const transport = story ? { ...story, seek: (t: number) => ((armed.current = true), story.seek(t)) } : undefined
+  const transport = story ? { ...story, seek: (t: number) => ((armed.current = true), halt(), story.seek(t)) } : undefined
 
   /** Rail + drawer are viewer chrome: off in sheets, `#static=1` and `#chrome=0` (unless the hash asks). */
   // Client-only (never in the SSR markup): the stage size is final in the hydration commit, so

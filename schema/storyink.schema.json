@@ -154,6 +154,13 @@
               ],
               "description": "Viewer camera while playing (default follow). follow: zoom to a readable scale when fit is too small and pan to each step; fit: keep the whole diagram in view. The reader's Follow toggle and #camera= win."
             },
+            "cameraTransition": {
+              "enum": [
+                "spring",
+                "continuous"
+              ],
+              "description": "How the live viewer's follow camera travels between steps (default spring). spring: a Motion spring per move; continuous: one retargeted analytic critically damped spring that keeps the camera's position and velocity when the reader presses next / previous / Play mid-move. Presentation only: frames, #t= and snapshot cameras and the animated SVG are unchanged. #transition= wins."
+            },
             "end": {
               "enum": [
                 "hold",
@@ -180,6 +187,30 @@
                           {
                             "type": "string",
                             "pattern": "^\\+\\s*\\d+(\\.\\d+)?$"
+                          },
+                          {
+                            "type": "object",
+                            "description": "Start relative to an event of an earlier step with this explicit id (compiled times, after reading holds).",
+                            "additionalProperties": false,
+                            "required": ["after"],
+                            "properties": {
+                              "after": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "The explicit id of an earlier step (same act)."
+                              },
+                              "on": {
+                                "type": "string",
+                                "enum": ["start", "arrive", "end"],
+                                "description": "start = its start; arrive = its last pulse lands; end (default) = its events have settled (before any reading hold)."
+                              },
+                              "offset": {
+                                "type": "number",
+                                "minimum": -600,
+                                "maximum": 600,
+                                "description": "Seconds after the event (default 0; negative = before)."
+                              }
+                            }
                           }
                         ]
                       },

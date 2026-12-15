@@ -2,6 +2,8 @@ import fs from "node:fs"
 import path from "node:path"
 import { fromMermaid } from "./core/mermaid/index.ts"
 import { formatDiagnostic, type Diagnostic } from "./core/validate.ts"
+import { prepareScene } from "./core/render/index.tsx"
+import { formatInspect, inspectStory } from "./core/inspect.ts"
 import { VERSION } from "./generated/meta.ts"
 import { readSkill, skillPath } from "./node/assets.ts"
 import { resolveChanges } from "./core/diff/resolve.ts"
@@ -40,6 +42,8 @@ ${bold("Usage")}
                    parse git diff (default: working tree vs merge base with main/master)
   storyink mermaid <in.mmd> [-o out.json]
   storyink validate <in|page.json> [--json]
+  storyink inspect <in.json|in.mmd|-> [--json] [--story auto|changes] [--pace N]
+                   the compiled story schedule (steps, beats, pulses, acts, anchor times); no browser
   storyink snapshot <out.html> [--theme light,dark] [--width N] [--sheet [themes|beats|acts]|--no-sheet] [--act <id>]
                    [--at 0.5,1.2,end] [--motion reduced] [--camera follow] [--pace N] [--scale 2] [-o dir] [--json]
                    [--rail] [--drawer <id|path>]   narration rail / change drawer in the --at captures
@@ -196,10 +200,12 @@ async function main(argv: string[]): Promise<number> {
     if (!html && !svg && !animated) html = input.name ? input.name.replace(/\.(json|mmd|mermaid)$/i, "") + ".html" : "diagram.html"
     const pinned = both ? undefined : theme(a)
     let ok = true
+    // Validate + lay out the (flag-adjusted) spec once for every output below.
+    const prepared = prepareScene(loaded.spec)
     if (html || svg) {
       const act = str(a, "--act")
       if (act && !svg) process.stderr.write(`${yellow("warn ")} --act applies to --svg (open the HTML with #act=${act})\n`)
-      const res = writeDiagram(loaded.spec, { html, svg, theme: pinned, ...(act ? { act } : {}) })
+      const res = writeDiagram(prepared, { html, svg, theme: pinned, ...(act ? { act } : {}) })
       if (!res.ok) printDiagnostics(res.diagnostics.filter((d) => d.path === "act"))
       if (res.html) console.log(`${green("wrote")} ${res.html.path} ${dim(kb(res.html.bytes))}`)
       if (res.svg) console.log(`${green("wrote")} ${res.svg.path} ${dim(kb(res.svg.bytes))}`)
@@ -209,7 +215,7 @@ async function main(argv: string[]): Promise<number> {
       const font = str(a, "--font") ?? "system"
       if (font !== "system" && font !== "embed") throw new Error(`--font must be system or embed, got "${font}"`)
       if (loaded.spec.story === undefined) process.stderr.write(`${yellow("warn ")} spec has no story; the animated SVG uses the auto story (add --story auto to silence)\n`)
-      const r = writeAnimatedSvg(loaded.spec, animated, { theme: both ? "both" : pinned, once: a.flags.has("--once"), font, snippetBase: process.cwd() })
+      const r = writeAnimatedSvg(prepared, animated, { theme: both ? "both" : pinned, once: a.flags.has("--once"), font, snippetBase: process.cwd() })
       for (const f of r.files) console.log(`${green("wrote")} ${f.path} ${dim(`${kb(f.bytes)} animated, ${f.theme}`)}`)
       if (r.snippet && both) console.log(`\n${dim("README snippet:")}\n${r.snippet}`)
       ok = ok && r.ok
@@ -281,6 +287,39 @@ async function main(argv: string[]): Promise<number> {
       else process.stderr.write(red(`invalid: ${loaded.diagnostics.filter((d) => d.severity === "error").length} error(s)\n`))
     }
     return loaded.ok ? 0 : 1
+  }
+
+  if (cmd === "inspect") {
+    const file = a._[1]
+    if (!file) throw new Error("inspect needs an input file (or - for stdin)")
+    const input = readInput(file)
+    if (looksLikePage(input.text)) throw new Error("inspect takes a diagram spec; inspect each figure's spec file of a page")
+    const loaded = parseSource(input.text, input.name)
+    if (!loaded.ok || !loaded.spec) {
+      if (a.flags.has("--json")) console.log(JSON.stringify({ version: 1, ok: false, diagnostics: loaded.diagnostics }, null, 2))
+      else printDiagnostics(loaded.diagnostics)
+      return 1
+    }
+    const storyFlag = str(a, "--story")
+    if (storyFlag !== undefined) {
+      if (storyFlag !== "auto" && storyFlag !== "changes") throw new Error(`--story takes "auto" or "changes", got "${storyFlag}"`)
+      if (storyFlag === "changes") loaded.spec.story = changesStoryOf(loaded.spec.story)
+      else if (loaded.spec.story === undefined) loaded.spec.story = "auto"
+    }
+    const pace = str(a, "--pace")
+    if (pace !== undefined) {
+      const n = Number(pace)
+      if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error(`--pace must be a number from 0 to 10, got "${pace}"`)
+      setStoryPace(loaded.spec, n)
+    }
+    const r = inspectStory(loaded.spec)
+    const diagnostics = [...loaded.diagnostics.filter((d) => !r.diagnostics.some((x) => x.path === d.path && x.message === d.message)), ...r.diagnostics]
+    if (a.flags.has("--json")) console.log(JSON.stringify({ ...r, diagnostics }, null, 2))
+    else {
+      printDiagnostics(diagnostics)
+      console.log(formatInspect(r))
+    }
+    return r.ok ? 0 : 1
   }
 
   if (cmd === "snapshot") {

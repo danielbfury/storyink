@@ -77,6 +77,76 @@ function uniqSorted(values: number[]): number[] {
   return s
 }
 
+/** Length of [a, b] already covered by earlier wires on one line. */
+function overlap(list: [number, number][] | undefined, a: number, b: number): number {
+  if (!list) return 0
+  let o = 0
+  for (const [s, e] of list) o += Math.max(0, Math.min(b, e) - Math.max(a, s))
+  return o
+}
+
+/**
+ * Uniform bucket grid over boxes for strict point-in-box queries. A box is filed in every
+ * bucket its closed extent touches, so any point strictly inside it lands in one of them
+ * (floor of a monotone map); the exact test then runs on those candidates only. Same answers
+ * as testing every box.
+ */
+export class BoxIndex {
+  private ox = 0
+  private oy = 0
+  private size = 1
+  private cols = 0
+  private rows = 0
+  private cells: number[][] = []
+
+  constructor(private boxes: Box[]) {
+    if (!boxes.length) return
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    let sum = 0
+    for (const b of boxes) {
+      minX = Math.min(minX, b.x)
+      minY = Math.min(minY, b.y)
+      maxX = Math.max(maxX, b.x + b.w)
+      maxY = Math.max(maxY, b.y + b.h)
+      sum += Math.max(b.w, b.h)
+    }
+    this.ox = minX
+    this.oy = minY
+    this.size = Math.max(16, sum / boxes.length)
+    this.cols = Math.floor((maxX - minX) / this.size) + 1
+    this.rows = Math.floor((maxY - minY) / this.size) + 1
+    this.cells = Array.from({ length: this.cols * this.rows }, () => [])
+    boxes.forEach((b, k) => {
+      const i0 = this.col(b.x)
+      const i1 = this.col(b.x + b.w)
+      const j0 = this.row(b.y)
+      const j1 = this.row(b.y + b.h)
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) this.cells[j * this.cols + i].push(k)
+    })
+  }
+
+  private col(x: number) {
+    return Math.floor((x - this.ox) / this.size)
+  }
+  private row(y: number) {
+    return Math.floor((y - this.oy) / this.size)
+  }
+
+  inside(x: number, y: number): boolean {
+    const i = this.col(x)
+    const j = this.row(y)
+    if (!(i >= 0 && j >= 0 && i < this.cols && j < this.rows)) return false
+    for (const k of this.cells[j * this.cols + i]) {
+      const b = this.boxes[k]
+      if (x > b.x + 0.01 && x < b.x + b.w - 0.01 && y > b.y + 0.01 && y < b.y + b.h - 0.01) return true
+    }
+    return false
+  }
+}
+
 /**
  * Orthogonal router on a sparse visibility grid built from obstacle
  * boundaries (inflated by `margin`) and channel midlines. Dijkstra over
@@ -122,20 +192,27 @@ export class Router {
     }
     this.baseX = withMid(xs)
     this.baseY = withMid(ys)
+    this.index = new BoxIndex(this.obstacles)
   }
 
-  private inside(x: number, y: number): boolean {
-    for (const b of this.obstacles)
-      if (x > b.x + 0.01 && x < b.x + b.w - 0.01 && y > b.y + 0.01 && y < b.y + b.h - 0.01) return true
-    return false
+  /** Spatial index over the inflated obstacles (fixed for the router's lifetime). */
+  private index: BoxIndex
+  /** Occupancy of the base grid (lines shared by every route), computed on first use. */
+  private base?: { xs: Map<number, number>; ys: Map<number, number>; nx: number; blocked: Uint8Array }
+
+  /** Strictly inside an inflated obstacle (0.01 tolerance). Pure function of (x, y). */
+  inside(x: number, y: number): boolean {
+    return this.index.inside(x, y)
   }
 
-  private overlap(horizontal: boolean, line: number, a: number, b: number): number {
-    const list = (horizontal ? this.usedH : this.usedV).get(key(line))
-    if (!list) return 0
-    let o = 0
-    for (const [s, e] of list) o += Math.max(0, Math.min(b, e) - Math.max(a, s))
-    return o
+  private baseGrid() {
+    if (this.base) return this.base
+    const gx = uniqSorted(this.baseX)
+    const gy = uniqSorted(this.baseY)
+    const blocked = new Uint8Array(gx.length * gy.length)
+    for (let j = 0; j < gy.length; j++) for (let i = 0; i < gx.length; i++) if (this.inside(gx[i], gy[j])) blocked[j * gx.length + i] = 1
+    this.base = { xs: new Map(gx.map((v, i) => [v, i])), ys: new Map(gy.map((v, j) => [v, j])), nx: gx.length, blocked }
+    return this.base
   }
 
   /** Discourage (not forbid) running along these lines, e.g. group borders. */
@@ -173,8 +250,17 @@ export class Router {
     const sy = ys.indexOf(key(S.y))
     const tx = xs.indexOf(key(T.x))
     const ty = ys.indexOf(key(T.y))
+    // Occupancy: base-grid cells come from the cache; only the stub lines are tested afresh.
+    const base = this.baseGrid()
+    const bi = xs.map((x) => base.xs.get(x) ?? -1)
+    const bj = ys.map((y) => base.ys.get(y) ?? -1)
     const blocked = new Uint8Array(nx * ny)
-    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) if (this.inside(xs[i], ys[j])) blocked[j * nx + i] = 1
+    for (let j = 0; j < ny; j++)
+      for (let i = 0; i < nx; i++)
+        if (bi[i] >= 0 && bj[j] >= 0 ? base.blocked[bj[j] * base.nx + bi[i]] : this.inside(xs[i], ys[j])) blocked[j * nx + i] = 1
+    // Earlier wires along each grid line (fixed while this route searches).
+    const rowUsed = ys.map((y) => this.usedH.get(key(y)))
+    const colUsed = xs.map((x) => this.usedV.get(key(x)))
     blocked[sy * nx + sx] = 0
     blocked[ty * nx + tx] = 0
 
@@ -223,9 +309,7 @@ export class Router {
         if (this.inside((x0 + x1) / 2, (y0 + y1) / 2)) continue
         const len = Math.abs(x1 - x0) + Math.abs(y1 - y0)
         const horizontal = nd === 0 || nd === 2
-        const ov = horizontal
-          ? this.overlap(true, y0, Math.min(x0, x1), Math.max(x0, x1))
-          : this.overlap(false, x0, Math.min(y0, y1), Math.max(y0, y1))
+        const ov = horizontal ? overlap(rowUsed[j], Math.min(x0, x1), Math.max(x0, x1)) : overlap(colUsed[i], Math.min(y0, y1), Math.max(y0, y1))
         const cost = d + len + (nd !== dir ? bend : 0) + ov * 1.5
         const ns = ncell * 4 + nd
         if (cost < dist[ns] - 1e-9) {

@@ -184,7 +184,7 @@ stay. The compiler warns when the end state still shows a spinner (`running`) or
 
 | step field  | meaning |
 | ----------- | ------- |
-| `at`        | seconds (absolute, must not go backwards) or `"+x"` = x s after the previous step **ends**; default `"+0"`. With reading holds an absolute `at` is a **minimum**: a step that starts a beat never starts before the previous beat's hold ends |
+| `at`        | seconds (absolute, must not go backwards), `"+x"` = x s after the previous step **ends**, or `{ "after": "<step id>", "on", "offset" }` (an event of an earlier step, [below](#event-relative-steps-at-after-on)); default `"+0"`. With reading holds an absolute `at` is a **minimum**: a step that starts a beat never starts before the previous beat's hold ends |
 | `reveal`    | ids that appear here (fade + 6 px rise). Nodes, groups, edges, notes (`note-<i>`), frames (`frame-<i>`). Ids never revealed are visible from the start (context). Wires into hidden nodes draw on once both ends are shown. |
 | `pulse`     | an edge / message id, a unique `"from->to"` (ambiguous pairs are an error), a list (parallel) or `{ "route": [...] }` (multi-hop, one ease over the whole route) or `{ "edge", "duration" }`. The wire draws on under the dot; the target glows on arrival. |
 | `highlight` | ids or `{ "ids": [...], "for": 1.5 }`: flood glow + text flash |
@@ -192,13 +192,62 @@ stay. The compiler warns when the end state still shows a spinner (`running`) or
 | `counter`   | `{ "id", "to" }` (or a list): rolls a node counter (`nodes[].counter = { id, value, label, prefix, suffix }`) |
 | `stop`      | chapter label: a tall scrubber tick, a beat-sheet title and a `Shift+←/→` stop |
 | `hold`      | seconds: the reading hold after the beat this step ends, overriding the computed one (not scaled by `pace`; `0` = go straight on) |
-| `id`        | step id (beat sheets, `__storyink.steps`) |
+| `id`        | step id (beat sheets, `__storyink.steps`, `at: { "after" }` anchors) |
 
 Story options beside `steps`: `spotlight: true` (a soft light follows the action; `focus` steers
 it), `spotlight: "veil"` (dims everything outside the step's focus box, see
 [Change stories](#change-stories)) and `rewind: "tape"` (default) or `"glitch"` (the loop / R replay reset effect in the HTML
 viewer). A pulse may also be `{ "edge", "reverse": true }` (travels to → from) and take
 `"delay": s` (starts that long after its step; a list of delayed pulses staggers).
+
+#### Event-relative steps (`at: { after, on }`)
+
+Start a step on an event of an earlier step instead of counting seconds: a status, toast or reply
+that follows a pulse's **arrival** stays in sync when the pulse's label (its adaptive flight),
+`duration`, `delay` or the reading pace changes.
+
+```json
+{ "id": "send", "caption": "The browser sends the order", "pulse": { "edge": "client->api", "label": "POST /orders" } },
+{ "id": "work", "at": { "after": "send", "on": "arrive" }, "status": { "id": "api", "to": "running" }, "pulse": { "edge": "api->db", "label": "INSERT" } },
+{ "at": { "after": "send", "on": "arrive", "offset": 0.2 }, "toast": { "near": "api", "text": "queued", "for": 2 } },
+{ "at": { "after": "work", "on": "arrive", "offset": 0.1 }, "status": { "id": "api", "to": "done" }, "pulse": { "edge": "client->api", "reverse": true, "label": "201" } }
+```
+
+- `after`: the explicit `id` of an **earlier** step (generated ids like `step-3` are not anchors;
+  ids must be unique among steps). `offset`: seconds after the event, default 0, may be negative
+  (−600…600).
+- `on`: `"start"` = when the step's own events begin (an act's entry step: its act body, after the
+  rewind / cut and morph); `"arrive"` = when its **last** pulse lands (the latest arrival of
+  parallel pulses, `delay` included; an error on a step without pulses); `"end"` (default) = when
+  the step's own events have settled (its end, **before** any reading hold), the time `"+0"` uses
+  for the previous step.
+- Times are the compiled ones, after reading holds: a hold that moves the anchor moves the anchored
+  step with it, never twice. An anchored step **without** its own `caption` / `stop` belongs to the
+  beat of the step before it (no reading hold in between, one stepped stop once every step of the
+  beat has settled). With a caption or stop it starts a beat as usual: the anchor is a minimum, the
+  previous beat's reading hold may start it later (`hold: 0` on that beat, or `pace: 0`, removes it).
+- Steps still run in order: an anchor before the previous step's start is an error (anchor on a
+  later event, raise `offset` or reorder). If only a reading hold causes it (a captioned step
+  between anchor and anchored step was pushed later), the step starts with the previous step and
+  a warning says so.
+- Rejected with hints: unknown / misspelt ids (with a suggestion), ambiguous (duplicate) ids,
+  self and forward references (so there are no cycles), `"arrive"` on a step without pulses, and
+  **cross-act** anchors (a rewind / cut resets the stage; anchor inside the act). Within an act
+  anchors follow the act's own timing; act state copies are compiled from the same times.
+- `storyink inspect spec.json` prints the resolved times (`← send.arrive+0.2`); see
+  [Inspecting a story](#inspecting-a-story-storyink-inspect).
+
+#### Inspecting a story (`storyink inspect`)
+
+`storyink inspect <spec> [--json] [--story auto|changes] [--pace N]` compiles the story (validate
+and lay out once, no browser, no rendering) and prints its schedule: duration, beats (start,
+settled stop, hold, chapter), each step's start / end / last pulse arrival / anchor, and each
+pulse's route, label, departure and arrival; act stories add each act's span and rewind / cut /
+morph windows. `--json` is the same as `{ version: 1, ok, diagnostics, type, title, story: {
+duration, lastEvent, pace, loop, steps, beats, chapters, pulses, acts? } }`, deterministic and
+concise (no geometry, routes as edge ids, no per-act state or hunks). Library: `inspectStory(spec
+| prepareScene(spec), { pace? })` and `formatInspect(result)` from `storyink/core` (browser-safe);
+OpenCode: the `storyink_inspect` tool. `version` is bumped only when a field changes meaning.
 
 #### Content steps (rich nodes, rows, lines, edges)
 
@@ -573,6 +622,20 @@ the whole diagram in view):
 - **Reduced motion** (stepped playback): the camera jumps, no easing.
 - **Seeking** with the scrubber or ←/→ moves the camera to that step (animated in full motion,
   jumped in reduced). `#t=` loads and `setTime()` don't move it.
+- **Transition** (`story.cameraTransition`, `#transition=` wins): `"spring"` (default) starts a
+  Motion spring per move, seeded with Motion's frame-estimated velocity. `"continuous"` drives the
+  camera with one analytic critically damped spring per axis (scale k, translate x / y in CSS px;
+  same ω = 2π / (1.2 · 0.75 s) as the default, so a move from rest follows the identical curve):
+  x(t) = g + (c₁ + c₂t)e^(−ωt), c₁ = x₀ − g, c₂ = v₀ + ωc₁. A new follow target mid-move restarts
+  the segment from the spring's own sampled position *and* velocity at that instant, so rapid
+  →/←/Play retargets and reversals never restart from rest. Each sample is evaluated from the
+  segment start (no integration: frame-rate independent); it overshoots at most once and snaps
+  exactly onto the goal once within ¼ px (1/2048 scale) and 1 px/s. Velocity intentionally
+  resets to zero (position kept) on a scrubber seek, `setTime()`, a settled `moveTo` / `#t=` /
+  hash placement, reduced motion (instant moves), a reader pan, wheel / −/+ / Fit zoom and
+  resize. Presentation only: frames, `cameraAt`, `#camera=follow&t=` and snapshot captures, the
+  static HTML and the animated SVG are byte-identical either way. Core: `CameraSpring`,
+  `springState`, `omegaOf`, `CAMERA_TOL`.
 - **Follow toggle** in the toolbar (`aria-pressed`, shortcut `F`), saved in
   `localStorage["storyink-follow"]` (`on`/`off`). Precedence: `#camera=` > the toggle >
   `story.camera`. Set it on auto stories with `{ "steps": "auto", "camera": "fit" }`,
@@ -588,7 +651,7 @@ in a 16:9 stage (`--width`, default 1280×720) with a `follow-deterministic` gat
 animated SVG (SMIL) has no follow camera.
 
 **Page contract:** `#t=<seconds|end>` seeks (paused), `#autoplay=0|1`, `#motion=full|reduced`,
-`#camera=follow|fit` (with `#t=`, `follow` shows the followed view),
+`#camera=follow|fit` (with `#t=`, `follow` shows the followed view), `#transition=spring|continuous`,
 `#static=1` (runtime off, final frame), `#sheet=beats` (one tile per step + final frame).
 `window.__storyink = { ready, duration, steps: [{ id, label, t0, t1, stop?, narrate? }], setTime(t), play(), pause(), replay(), step(dir, chapter?), stepAnimated(), state(), camera(), pace(), setPace(n) }`;
 `duration` and `steps` follow the timeline in effect (the reader's pace); `pace()` / `setPace(n)`
@@ -596,7 +659,9 @@ read and set it (`setPace` is the reader's choice, stored like the toolbar's);
 `step(1 | -1, chapter?)` is the animated step move below and returns a Promise that resolves when
 the move ends (or is interrupted); `stepAnimated()` is the running move `{ dir, target }` or null.
 `state()` reads the clock and mode directly (no render lag).
-`camera()` returns `{ mode, follow, k, x, y, goal, step, engaged, suspended, userK, viewport }`
+`camera()` returns `{ mode, follow, k, x, y, goal, step, engaged, suspended, userK, viewport,
+transition, velocity, spring }` (`velocity`: Motion's estimate of the displayed camera's velocity;
+`spring`: with `"continuous"`, the analytic `{ pos, vel, done, t }` sample now, else null)
 (a diagram point p is drawn at `x + (p.x − viewBox.x)·k`).
 Keys: space play/pause, →/← step moves (Shift: by chapter), R replay, M motion, F follow,
 [ / ] pauses shorter / longer, 0 fit, +/− zoom. `#pace=<n>` sets the reading-hold pace.

@@ -45,7 +45,10 @@
     "verify:viewer": "bun run build && bun scripts/viewer-verify.ts",
     "verify:narrate": "bun run gen && bun scripts/narrate-verify.ts",
     "verify:page": "bun run gen && bun scripts/page-verify.ts",
-    "verify:deck": "bun run build && bun scripts/deck-verify.ts"
+    "verify:camera": "bun run build && bun scripts/camera-verify.ts",
+    "verify:deck": "bun run build && bun scripts/deck-verify.ts",
+    "bench": "bun run gen && bun scripts/bench.ts",
+    "bench:snapshot": "bun run gen && bun scripts/snapshot-bench.ts"
   },
   "dependencies": {
     "@kitlangton/rolling-number": "0.4.1",

@@ -15,6 +15,8 @@ export interface TimelineStep {
   focus?: string | string[]
   /** Narration (viewer rail); a narrated step without a caption gets a fallback caption. */
   narrate?: import("../spec.ts").Narrate
+  /** Event-anchored start (`at: { after }`): the id of the step it is anchored on. */
+  after?: string
   /** Title parts for beat tiles: pulse paths, revealed node names, counter changes. */
   parts?: { paths: string[]; reveals: string[]; counters: string[]; acts?: string[] }
 }
@@ -82,6 +84,8 @@ export interface Timeline {
   motion: "full" | "reduced" | "system"
   /** Author's viewer camera ("follow" default). */
   camera?: "follow" | "fit"
+  /** Author's live camera transition ("spring" default; "continuous" keeps velocity across retargets). */
+  cameraTransition?: "spring" | "continuous"
   /** The reading-hold pace this timeline was compiled with. */
   pace?: number
   /** What the viewer needs to recompile for another pace (`recompilePace`). */

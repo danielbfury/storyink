@@ -236,7 +236,8 @@ the static diagram.
   readable scale and pans from step to step, moving only when the step leaves the middle 80 % of
   the view, then eases back to fit. Your own zoom is kept; a drag pauses following until the next
   step that is out of view. **Follow** (`F`, remembered), `#camera=fit`, `"camera": "fit"` or
-  `--camera fit` turn it off.
+  `--camera fit` turn it off. `"cameraTransition": "continuous"` (or `#transition=continuous`)
+  keeps the camera's momentum when you press →/← faster than a move settles.
 - **Deterministic.** Every frame is a pure function of time (`storyState(scene, timeline, t)`), so
   `#t=2.5` seeks exactly, and [snapshots](#snapshots-and-the-agent-loop) render stills and beat
   sheets whose gates check that the end frame and the reduced-motion page match the static diagram.
@@ -996,7 +997,11 @@ storyink snapshot out.html --sheet beats --preview out.jpg   # one compact JPEG 
 
 Exit codes: 0 pass, 1 gate failed (or invalid input), 2 no browser. The browser is
 `$STORYINK_CHROME`, then the newest Playwright `chrome-headless-shell`, then system Chrome
-(`--headless=new`). `--width` sets the window (16:9 captures for `--camera follow`, `--rail` and
+(`--headless=new`). One snapshot starts one browser (a second only for `--scale 2` with a preview
+or a labelled slides / scrolly sheet, which capture at 1×) and drives it over the DevTools pipe;
+every capture and DOM check loads in a fresh browser context and tab under the same virtual-time
+budget as before, and the browser is closed when the snapshot returns, fails or is aborted.
+`--width` sets the window (16:9 captures for `--camera follow`, `--rail` and
 `--drawer`, default 1280×720), `-o` the output directory (default: next to the HTML) and `--json`
 prints the receipt.
 
@@ -1178,6 +1183,8 @@ storyink diff [<range>|<base> [<head>]] [--staged] [--patch file|-] [-o changes.
                  parse git diff (default: working tree vs merge base with main/master)
 storyink mermaid <in.mmd> [-o out.json]
 storyink validate <in|page.json> [--json]
+storyink inspect <in.json|in.mmd|-> [--json] [--story auto|changes] [--pace N]
+                 the compiled story schedule: steps, beats, pulses, acts, anchor times (no browser)
 storyink snapshot <out.html> [--theme light,dark] [--width N] [--sheet [themes|beats|acts]|--no-sheet] [--act <id>]
                  [--at 0.5,1.2,end] [--motion reduced] [--camera follow] [--pace N] [--scale 2] [-o dir] [--json]
                  [--rail] [--drawer <id|path>]   narration rail / change drawer in the --at captures
@@ -1201,6 +1208,7 @@ input (`x.json` → `x.html`). `--theme both` needs `--animated-svg`. `--pace` t
 | `storyink_diff` | `range`, `base`, `head`, `staged`, `patch` (diff text), `paths` (pathspecs), `output` |
 | `storyink_from_mermaid` | `mermaid` (required), `output` |
 | `storyink_validate` | `spec`, `mermaid` or `path` |
+| `storyink_inspect` | `spec`, `mermaid` or `path`; `story` (`auto` `changes`); `pace` (0–10) — the compiled schedule, no browser |
 | `storyink_snapshot` | `html` (required); `themes`; `width`; `outDir`; `at`; `sheet` (`themes` `beats` `acts` `none`); `act`; `image` (`overview` `full` `none`); `maxImageSize` (256–2048, default 1024); `motion` (`full` `reduced`); `camera` (`fit` `follow`); `pace`; `rail`; `drawer`; `figure`; `slides`; `builds`; `scrolly` |
 
 ### Viewer keys
@@ -1323,7 +1331,7 @@ read `package.json` `main`, which is why the repo ships a root `server.js` that 
 Rebuild after changes, then restart the server (or touch the config) to reload.
 
 This adds the tools `storyink_render`, `storyink_diff`, `storyink_from_mermaid`,
-`storyink_validate` and `storyink_snapshot` ([parameters](#opencode-tools)).
+`storyink_validate`, `storyink_inspect` and `storyink_snapshot` ([parameters](#opencode-tools)).
 
 - `storyink_render` takes a diagram or a page as `spec` (object or JSON) or `path`, renders with
   `changes` from `storyink_diff`, and can write the animated SVG.
@@ -1427,6 +1435,17 @@ bun run verify:narrate     # narration rail and change drawer
 bun run verify:page        # pages: embedded figures, focus, #fig= and solo
 bun run verify:deck        # scrollytelling and slides
 ```
+
+`bun run bench` times validate / layout / compile / render for a small example and synthetic flat
+and grouped graphs (25, 100, 200 nodes), and hashes every output (example specs too). Capture a
+report before a change and compare after: `bun run bench -- --out /tmp/base.json`, then
+`bun run bench -- --compare /tmp/base.json` exits 1 if any output differs (`--quick` skips the
+200-node cases).
+
+`bun run bench:snapshot` times `snapshot()` on a story diagram, an act story (`--sheet acts`), a
+page, a deck (`--slides`) and a scrolly page, counting browser launches with a wrapper executable
+and recording capture hashes (`--samples n`, `--only diagram,acts`, `--out run.json`, `--impl
+<module>` to time another snapshot module the same way).
 
 All design tokens (palette, type, geometry, motion) live in `src/theme/tokens.ts` and are
 exported as CSS variables.

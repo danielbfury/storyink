@@ -1,5 +1,58 @@
 # Changelog
 
+## Unreleased
+
+- **Velocity-preserving follow camera (opt-in)** — `story.cameraTransition: "continuous"` (or
+  `#transition=continuous`) drives the live follow camera with one analytic critically damped
+  spring per axis (k, x, y) that is retargeted, not restarted: a new step target mid-move starts
+  from the spring's exact sampled position and velocity, so rapid →/←, reversals and Play keep
+  their momentum. Same ω as the default spring (identical from rest), frame-rate independent,
+  exact settle onto the goal. Velocity deliberately resets on seeks, settled / hash placements,
+  reduced motion, pans, zooms and resizes. Default `"spring"` is unchanged; frames, `cameraAt`,
+  `#t=` / snapshot captures and the SVG are identical either way. `camera()` adds `transition`,
+  `velocity` and `spring`; core exports `CameraSpring`, `springState`, `omegaOf`, `CAMERA_TOL`.
+  `bun run verify:camera` traces both transitions in Chrome and writes a side-by-side pair.
+
+- **Event-relative steps** — `at: { "after": "<step id>", "on": "start" | "arrive" | "end",
+  "offset"?: s }` starts a step on an event of an earlier step: its start, its last pulse's arrival
+  or its settled end (default), as compiled (after reading holds, so holds never shift it twice). A
+  status, toast or reply anchored on a labelled pulse's arrival follows when the label (adaptive
+  flight), `duration` or pace changes. Caption-less anchored steps stay in the anchor's beat.
+  Missing / ambiguous / self / forward / cross-act anchors and `"arrive"` without pulses are
+  errors with hints. Stories without the new shape compile to identical timelines. Example:
+  `examples/stories/anchored-reply.architecture.json`.
+- **`storyink inspect <spec> [--json]`** — the compiled schedule without a browser: duration,
+  steps (start / end / arrival / hold / anchor), beats, chapters, pulses (route, label, departure,
+  arrival) and act rewind / cut / morph windows; versioned, deterministic JSON with no geometry.
+  Also `inspectStory` / `formatInspect` in `storyink/core` and the `storyink_inspect` plugin tool.
+- **Lay out once per render** — `prepareScene(spec)` (core and node) validates and lays out in one
+  pass, reusing the layout validation already does for its story check; same diagnostics as
+  `validate`, same scene as `layout`. `writeDiagram` and `writeAnimatedSvg` take a prepared result
+  (or prepare once themselves) and render every output from that one scene, so `storyink render
+  -o x.html --svg x.svg --animated-svg y.svg --theme both` lays a story spec out twice (parse +
+  prepare) instead of 11 times; the plugin's render tool likewise. A prepared result is a frozen
+  snapshot: change the spec, prepare again. Output is byte-identical.
+- **Faster edge routing** — the router files obstacles in a spatial index and caches the
+  occupancy of the grid lines every route shares, testing only each route's stub lines afresh;
+  earlier-wire lookups are hoisted out of the search loop. Same routes (golden test against the
+  0.6.0 router); on synthetic graphs layout drops from 1.5 s to 77 ms (100 nodes) and 25 s to 0.6 s (200 nodes).
+- **`bun run bench`** — developer benchmark: per-stage timings for an example and synthetic
+  25 / 100 / 200-node graphs, plus output hashes for every example; `--compare` checks parity
+  against an earlier report.
+- **One browser per snapshot** — `snapshot()` starts one headless browser per call (was: one per
+  screenshot and per DOM check, 7–14 per call) and drives it over `--remote-debugging-pipe` (no
+  port, no WebSocket, no new dependency). Every capture / DOM read still gets a fresh browser
+  context and tab (own storage, no state from the previous capture), the same virtual-time budget
+  (armed before the tab's first navigation), the same window size and device scale factor (still
+  the process flag; `--scale 2` with a 1× preview / labelled sheet adds a second browser), so
+  captures are byte-identical to 0.6.0 except frames that already varied between runs. The browser
+  is closed in a `finally` (success, gate failure, abort, timeout); a crashed browser is relaunched
+  once. Executable discovery, gates and receipts (the `--version` probe stays a separate process; `flags` now also list `--remote-debugging-pipe`)
+  are otherwise unchanged; `screenshotPage` stays one-shot. `bun run bench:snapshot`, 5 samples each, median
+  wall time and processes per call (incl. the version probe), headless shell 1234 on an Apple M1
+  Pro: story diagram 3.91 → 2.20 s (13 → 2), act story + acts sheet 4.06 → 2.20 s (14 → 2), page
+  2.37 → 1.49 s (7 → 2), deck `--slides` 3.75 → 2.34 s (12 → 2), scrolly `all` 2.64 → 1.50 s (9 → 2).
+
 ## 0.6.0
 
 - **Payload label track** — a pulse label now appears at departure parked clear of the source box,

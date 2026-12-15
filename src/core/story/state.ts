@@ -476,7 +476,9 @@ export function beatGroups(tl: Timeline): number[][] {
     open.push(i)
     const next = tl.steps[i + 1]
     const chained = !!next && next.t0 - s.t1 <= 0.05 && !next.stop
-    const joins = next && (next.t0 <= s.t0 + 1e-9 || (chained && (!next.caption || revealsTarget(tl, i, i + 1))))
+    // An event-anchored step without its own caption / stop belongs to the beat it is anchored in.
+    const anchored = !!next?.after && !next.caption && !next.stop
+    const joins = next && (next.t0 <= s.t0 + 1e-9 || anchored || (chained && (!next.caption || revealsTarget(tl, i, i + 1))))
     if (!joins) {
       groups.push(open)
       open = []
@@ -590,7 +592,9 @@ export function steppedSchedule(tl: Timeline): SteppedStop[] {
     // when that is 0 (pace 0 / hold 0) a stepped stop still shows for the caption's read time.
     // Floored at the bare-beat hold: a stepped stop has no animation time to read in.
     const h = tl.steps[last].hold
-    out.push({ step: last, t: stopTime(tl, last), hold: h && h > 0 ? Math.max(h, STEPPED_MIN) : cap ? readTime(cap) : STEP_BEAT })
+    // Anchored beats can overlap (a later step settles before an earlier one): stop once all settle.
+    const t = g.some((i) => tl.steps[i].after) ? stopTime(tl, last, Math.max(...g.map((i) => tl.steps[i].t1))) : stopTime(tl, last)
+    out.push({ step: last, t, hold: h && h > 0 ? Math.max(h, STEPPED_MIN) : cap ? readTime(cap) : STEP_BEAT })
   }
   out.push({ step: tl.steps.length, t: tl.duration, hold: 0 })
   return out
@@ -601,10 +605,10 @@ export function steppedSchedule(tl: Timeline): SteppedStop[] {
  * (a "+0" chain), so the time always names step i. `stepped` state applies step i's
  * completions up to its end regardless.
  */
-function stopTime(tl: Timeline, i: number): number {
+function stopTime(tl: Timeline, i: number, t1 = tl.steps[i].t1): number {
   const s = tl.steps[i]
   const next = tl.steps[i + 1]
-  const end = Math.min(s.t1, tl.duration)
+  const end = Math.min(t1, tl.duration)
   const t = next && next.t0 <= end ? next.t0 - 1e-4 : end
   return Math.max(s.t0, Math.round(t * 1e4) / 1e4)
 }

@@ -1,7 +1,7 @@
 import { story as S } from "../../theme/tokens.ts"
 import { narrateCaption, narrateReading, resolveCite } from "./narrate.ts"
 import type { Pt, Scene } from "../scene.ts"
-import type { PulseRef, Spec, Story, StoryStep } from "../spec.ts"
+import type { PulseRef, Spec, StepAnchor, Story, StoryStep } from "../spec.ts"
 import type { Diagnostic } from "../validate.ts"
 import { autoStory } from "./auto.ts"
 import { changesStory, changeWindow, expandChanges, wireDuration } from "./changes.ts"
@@ -199,7 +199,9 @@ export function compileStory(scene: Scene, spec: Spec): CompileResult {
   // holds are the viewer's pacing, not story the author has to shorten.
   const timeline = second.timeline && { ...second.timeline, pace, source: storySource(scene, spec) }
   if (timeline?.acts && timeline.acts.length > 1) actStates(scene, spec, timeline)
-  return { timeline, diagnostics: first.diagnostics }
+  // …except an event-relative start that only the holds make impossible (pass 2 only).
+  const late = second.diagnostics.filter((d) => d.severity === "warning" && /\.at$/.test(d.path) && !first.diagnostics.some((x) => x.path === d.path))
+  return { timeline, diagnostics: late.length ? [...first.diagnostics, ...late] : first.diagnostics }
 }
 
 /** Persistent channels: what an act's segment overrides (everything time-local stays shared). */
@@ -358,6 +360,38 @@ function compileOnce(scene: Scene, spec: Spec, plan?: HoldPlan, beatEnds?: Map<n
   const actWin: ActWindow[] = []
   const snaps: (() => void)[] = []
   const body: number[] = []
+  // Event-relative starts (`at: { after, on, offset }`): the latest pulse arrival per step.
+  const arrivals: (number | undefined)[] = []
+  const bodyStart: number[] = []
+  const anchorTime = (a: StepAnchor, i: number, p: string): number | undefined => {
+    const ref = a.after
+    const on = a.on ?? "end"
+    const ids = story.steps.map((s) => (s && typeof s.id === "string" ? s.id : undefined))
+    const hits = ids.flatMap((id, j) => (id === ref ? [j] : []))
+    const ofId = (j: number) => `story.steps[${j}]`
+    if (!hits.length) {
+      const known = ids.slice(0, i).filter((x): x is string => !!x)
+      const near = closest(ref, known)
+      const gen = /^step-(\d+)$/.exec(ref)
+      return void err(`${p}.at.after`, `no step has id "${ref}"`, near ? `did you mean "${near}"?` : gen ? `generated step ids are not anchors: give ${ofId(Number(gen[1]) - 1)} an "id"` : known.length ? `earlier step ids: ${known.slice(-6).join(", ")}` : `give the earlier step an "id" and anchor on it`)
+    }
+    if (hits.length > 1) return void err(`${p}.at.after`, `step id "${ref}" is ambiguous (${hits.map(ofId).join(", ")})`, "give each step a unique id")
+    const j = hits[0]
+    if (j === i) return void err(`${p}.at.after`, `step "${ref}" cannot start after itself`, `anchor on an earlier step, or use "+x"`)
+    if (j > i) return void err(`${p}.at.after`, `"${ref}" is ${ofId(j)}, after this step (forward reference)`, `anchor on an earlier step, or move this step after ${ofId(j)}`)
+    if (ap && ap.of[j] !== ap.of[i])
+      return void err(`${p}.at.after`, `"${ref}" is in act "${ap.acts[ap.of[j]]?.id}", this step in act "${ap.acts[ap.of[i]]?.id}"`, "anchors stay inside one act (a rewind / cut resets the stage): anchor on a step of this act, or use \"+x\"")
+    const s = steps[j]
+    let t: number
+    if (on === "start") t = bodyStart[j]
+    else if (on === "end") t = s.t1
+    else {
+      const ar = arrivals[j]
+      if (ar === undefined) return void err(`${p}.at.on`, `step "${ref}" has no pulse to arrive`, `use "on": "end" (or "start"), or anchor on a pulse step`)
+      t = ar
+    }
+    return t + (typeof a.offset === "number" ? a.offset : 0)
+  }
 
   story.steps.forEach((step: StoryStep, i) => {
     const p = `story.steps[${i}]`
@@ -370,6 +404,14 @@ function compileOnce(scene: Scene, spec: Spec, plan?: HoldPlan, beatEnds?: Map<n
       // before its beat-mates, e.g. a staggered pulse step chained after a "+0" neighbour).
       if (authoredT0 && i > 0 && steps[i - 1]) t0 = Math.max(t0, steps[i - 1].t0 + (step.at - authoredT0[i - 1]))
       if (t0 < prevT0 - 1e-9) err(`${p}.at`, `at ${t0}s goes backwards (previous step starts at ${+prevT0.toFixed(3)}s)`, `use "+${Math.max(0, +(t0 - prevEnd).toFixed(2))}" or a later time`)
+    } else if (typeof step.at === "object" && step.at !== null) {
+      t0 = anchorTime(step.at, i, p) ?? prevEnd
+      // Pass 2: a reading hold moved a step between the anchor and this one later. Steps stay in
+      // order (start with the previous step) and the author hears about it.
+      if (plan && t0 < prevT0 - 1e-9) {
+        warn(`${p}.at`, `a reading hold moves story.steps[${i - 1}] past this step's anchor; it starts with that step (${+prevT0.toFixed(3)}s, not ${+t0.toFixed(3)}s)`, `anchor on story.steps[${i - 1}] (give it an "id"), or set "hold": 0 on the beat before it`)
+        t0 = prevT0
+      } else if (t0 < prevT0 - 1e-9) err(`${p}.at`, `starts at ${+t0.toFixed(3)}s, before the previous step (${+prevT0.toFixed(3)}s)`, `steps run in order: anchor on a later event, raise "offset", or move this step before story.steps[${i - 1}]`)
     } else {
       const m = /^\+\s*(\d+(?:\.\d+)?)$/.exec(step.at.trim())
       if (!m) {
@@ -420,6 +462,7 @@ function compileOnce(scene: Scene, spec: Spec, plan?: HoldPlan, beatEnds?: Map<n
     // A segment of an act story: steps of undone acts happen "never".
     if (pin?.cancel.has(i)) t0 = capT0 = NEVER
     const cancelled = pin?.cancel.has(i) === true
+    bodyStart[i] = t0
     const ends = [t0]
 
     // Reveal.
@@ -571,6 +614,7 @@ function compileOnce(scene: Scene, spec: Spec, plan?: HoldPlan, beatEnds?: Map<n
         else glows.push({ node: arriveNode, t: tf1, dur: S.glow.duration, cx: end.x, cy: end.y, ...(tone ? { tone } : {}) })
       }
       ends.push(tf1)
+      arrivals[i] = Math.max(arrivals[i] ?? -Infinity, tf1)
     })
 
     // Highlights.
@@ -624,7 +668,7 @@ function compileOnce(scene: Scene, spec: Spec, plan?: HoldPlan, beatEnds?: Map<n
     const label = stop ?? (step.caption ? truncate(step.caption, 40) : composeTitle([parts], 48, i > 0 && isEmptyStep(step) ? "Hold" : "Start"))
     const be = beatEnds?.get(i)
     const focus = cs.focus ?? actFocus
-    steps.push({ id: step.id ?? `step-${i + 1}`, label, t0: stepStart, t1, parts, ...(focus ? { focus } : {}), ...(stop ? { stop } : {}), ...(step.caption ? { caption: step.caption } : {}), ...(step.narrate ? { narrate: step.narrate } : {}), ...(be ? { hold: Math.round(be.hold * 1000) / 1000 } : {}) })
+    steps.push({ id: step.id ?? `step-${i + 1}`, label, t0: stepStart, t1, parts, ...(focus ? { focus } : {}), ...(stop ? { stop } : {}), ...(typeof step.at === "object" && step.at && typeof step.at.after === "string" ? { after: step.at.after } : {}), ...(step.caption ? { caption: step.caption } : {}), ...(step.narrate ? { narrate: step.narrate } : {}), ...(be ? { hold: Math.round(be.hold * 1000) / 1000 } : {}) })
     prevEnd = t1
     prevT0 = t0
 
@@ -760,6 +804,7 @@ function compileOnce(scene: Scene, spec: Spec, plan?: HoldPlan, beatEnds?: Map<n
     autoplay: story.autoplay === true,
     motion: story.motion ?? "full",
     ...(story.camera ? { camera: story.camera } : {}),
+    ...(story.cameraTransition ? { cameraTransition: story.cameraTransition } : {}),
     loop: story.end === "loop",
     // Step ends round up, so a step's settled stop is never a hair before its own events (a dot
     // 0.4 ms short of arrival is still drawn in flight).

@@ -54,7 +54,7 @@ describe("plugin", () => {
     expect(plugin.id).toBe("storyink")
     await plugin.setup(m.ctx as any)
     expect(m.namespaces[0].name).toBe("storyink")
-    expect(m.tools.map((t) => t.name).sort()).toEqual(["diff", "from_mermaid", "render", "snapshot", "validate"])
+    expect(m.tools.map((t) => t.name).sort()).toEqual(["diff", "from_mermaid", "inspect", "render", "snapshot", "validate"])
     for (const t of m.tools) {
       expect(t.options.namespace).toBe("storyink")
       expect(t.input.type).toBe("object")

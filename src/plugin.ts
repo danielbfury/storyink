@@ -8,10 +8,11 @@ import { resolveChanges } from "./core/diff/resolve.ts"
 import type { Spec } from "./core/spec.ts"
 import { readSkill, skillPath } from "./node/assets.ts"
 import { asDiffSet, diffSetFrom, diffSetJson, diffSummary, gitDiff } from "./node/git.ts"
-import { parseSource, setStoryCamera, setStoryMotion, setStoryPace, snapshot, writeAnimatedSvg, writeDiagram, type SnapshotReceipt } from "./node/index.ts"
+import { parseSource, prepareScene, setStoryCamera, setStoryMotion, setStoryPace, snapshot, writeAnimatedSvg, writeDiagram, type SnapshotReceipt } from "./node/index.ts"
 import type { ThemeName } from "./theme/tokens.ts"
 import { loadPage, looksLikePage, writePage } from "./node/page.ts"
 import type { DiffSet } from "./core/diff/types.ts"
+import { formatInspect, inspectStory } from "./core/inspect.ts"
 
 export const PLUGIN_ID = "storyink"
 
@@ -231,9 +232,10 @@ const plugin = {
               content: `storyink: spec is invalid, nothing written.\n${summarize(s.diagnostics)}`,
               metadata: { ok: false, diagnostics: s.diagnostics },
             }
-          const res = writeDiagram(s.spec, { html: abs(i.output), ...(i.svg ? { svg: abs(i.svg) } : {}), ...(i.theme ? { theme: i.theme } : {}) })
+          const prepared = prepareScene(s.spec)
+          const res = writeDiagram(prepared, { html: abs(i.output), ...(i.svg ? { svg: abs(i.svg) } : {}), ...(i.theme ? { theme: i.theme } : {}) })
           const anim = i.animatedSvg
-            ? writeAnimatedSvg(s.spec, abs(i.animatedSvgPath ?? i.output.replace(/\.html?$/i, "") + ".animated.svg"), {
+            ? writeAnimatedSvg(prepared, abs(i.animatedSvgPath ?? i.output.replace(/\.html?$/i, "") + ".animated.svg"), {
                 theme: i.animatedSvg === "both" ? "both" : (i.theme ?? "light"),
                 once: i.once === true,
                 font: i.font ?? "system",
@@ -358,6 +360,44 @@ const plugin = {
               ? `storyink: valid${s.diagnostics.length ? ` with warnings\n${summarize(s.diagnostics)}` : ""}`
               : `storyink: invalid\n${summarize(s.diagnostics)}`,
             metadata: { ok: s.ok, diagnostics: s.diagnostics },
+          }
+        },
+      })
+
+      editor.add({
+        name: "inspect",
+        description:
+          "Compile a storyink spec's story without a browser and return its schedule: duration, steps (start / end / pulse arrival / reading hold / anchor times), beats, chapters, pulses (departure, arrival, route, label) and acts (rewind / cut / morph windows). Use it to check timing and `at: { after, on }` anchors before rendering.",
+        input: {
+          type: "object",
+          properties: {
+            spec: { description: "storyink spec object, or a JSON string", type: ["object", "string"] },
+            mermaid: { type: "string" },
+            path: { type: "string", description: "Or a .json/.mmd spec file" },
+            story: { type: "string", enum: ["auto", "changes"], description: 'Inspect the auto story (when the spec has none) or the "changes" walkthrough' },
+            pace: { type: "number", minimum: 0, maximum: 10, description: "Reading holds × pace (default: the spec's, else 0.6)" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "storyink" },
+        execute: async (input) => {
+          const i = input as { spec?: unknown; mermaid?: string; path?: string; story?: "auto" | "changes"; pace?: number }
+          let text: string | undefined
+          try {
+            text = i.path ? fs.readFileSync(abs(i.path), "utf8") : undefined
+          } catch (e) {
+            return { content: `storyink: could not read ${i.path}: ${(e as Error).message}`, metadata: { ok: false } }
+          }
+          if (looksLikePage(text ?? i.spec)) return { content: "storyink: inspect takes a diagram spec; inspect each figure's spec of a page", metadata: { ok: false } }
+          const s = text !== undefined ? parseSource(text, i.path) : specFrom(i)
+          if (!s.ok || !s.spec) return { content: `storyink: invalid\n${summarize(s.diagnostics)}`, metadata: { ok: false, diagnostics: s.diagnostics } }
+          if (i.story === "auto" && s.spec.story === undefined) s.spec.story = "auto"
+          if (i.story === "changes") s.spec.story = changesStoryOf(s.spec.story)
+          if (typeof i.pace === "number") setStoryPace(s.spec, i.pace)
+          const r = inspectStory(s.spec)
+          return {
+            content: [formatInspect(r), r.diagnostics.length ? `diagnostics:\n${summarize(r.diagnostics)}` : ""].filter(Boolean).join("\n"),
+            metadata: r as unknown as Json,
           }
         },
       })

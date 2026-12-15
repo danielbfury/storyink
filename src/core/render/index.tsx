@@ -3,10 +3,10 @@ import { COMMIT_MONO_400, COMMIT_MONO_700 } from "../../generated/font.ts"
 import { VERSION } from "../../generated/meta.ts"
 import { VIEWER_JS } from "../../generated/viewer.ts"
 import { themeCss, type ThemeName } from "../../theme/tokens.ts"
-import { layout } from "../layout/index.ts"
+import { layout, layoutFrom } from "../layout/index.ts"
 import type { Scene } from "../scene.ts"
 import type { Spec } from "../spec.ts"
-import { validate, type Diagnostic } from "../validate.ts"
+import { validateLaidOut, type Diagnostic, type ValidationResult } from "../validate.ts"
 import { App } from "./App.tsx"
 import { diagramCss, fontFaceCss, viewerCss } from "./css.ts"
 import { Diagram } from "./Diagram.tsx"
@@ -25,16 +25,44 @@ export class StoryinkError extends Error {
   }
 }
 
+/**
+ * A spec validated and laid out once: the normalised spec, its diagnostics and the scene
+ * (geometry + compiled timeline). Pass `scene` to `renderSvg` / `renderHtml` /
+ * `animatedSvg`, or the whole object to the `storyink/node` writers, to render several
+ * outputs without validating or laying out again. A snapshot: later edits to `spec` are
+ * not reflected in `scene` (prepare again after changing the spec).
+ */
+export interface PreparedScene extends ValidationResult {
+  /** Set when `ok`. */
+  scene?: Scene
+}
+
+const prepared = new WeakSet<object>()
+
+/** Was this object returned by `prepareScene`? */
+export const isPreparedScene = (x: unknown): x is PreparedScene => typeof x === "object" && x !== null && prepared.has(x)
+
+/**
+ * Validate and lay out in one pass: the story check's layout inside validation is reused
+ * for the scene. Same diagnostics as `validate`, same scene as `layout(spec)`. Never throws.
+ */
+export function prepareScene(input: Spec | unknown): PreparedScene {
+  const { result, base } = validateLaidOut(input)
+  const out: PreparedScene = result.ok && result.spec ? { ...result, scene: base ? layoutFrom(base, result.spec) : layout(result.spec) } : result
+  Object.freeze(out)
+  prepared.add(out)
+  return out
+}
+
+const invalid = (diagnostics: Diagnostic[]) =>
+  new StoryinkError(`invalid spec: ${diagnostics.filter((d) => d.severity === "error").map((d) => `${d.path}: ${d.message}`).join("; ")}`, diagnostics)
+
 /** Validate (if needed) and lay out a spec. Throws StoryinkError with diagnostics on invalid input. */
-export function toScene(input: Spec | Scene | unknown): Scene {
+export function toScene(input: Spec | Scene | PreparedScene | unknown): Scene {
   if (isScene(input)) return input
-  const v = validate(input)
-  if (!v.ok || !v.spec)
-    throw new StoryinkError(
-      `invalid spec: ${v.diagnostics.filter((d) => d.severity === "error").map((d) => `${d.path}: ${d.message}`).join("; ")}`,
-      v.diagnostics,
-    )
-  return layout(v.spec)
+  const p = isPreparedScene(input) ? input : prepareScene(input)
+  if (!p.ok || !p.scene) throw invalid(p.diagnostics)
+  return p.scene
 }
 
 /** Does the scene use 0.4 rich nodes (their CSS / palette is only emitted then)? */

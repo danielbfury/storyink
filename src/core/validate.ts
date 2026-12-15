@@ -6,6 +6,7 @@ import {
   EMPHASES,
   ICONS,
   ROW_STATUSES,
+  STEP_EVENTS,
   EDGE_STYLES,
   FRAME_KINDS,
   GRAPH_NODE_KINDS,
@@ -33,6 +34,8 @@ import { lineOf, parseRef } from "./anchor.ts"
 import { codeVersions } from "./layout/panels.ts"
 import { hunksOfNode, rowsOfNode } from "./layout/diffnode.ts"
 import { applyChanges } from "./layout/delta.ts"
+import { countLayout } from "./layout/stats.ts"
+import type { Scene } from "./scene.ts"
 import { parseHunks } from "./diff/parse.ts"
 import { TONES } from "../theme/tones.ts"
 import { membership } from "./story/acts.ts"
@@ -152,6 +155,21 @@ function unknownKeys(c: Collector, o: Obj, allowed: Set<string>, path: string) {
 
 /** Validate a spec value (parsed JSON or a JSON string). Never throws. */
 export function validate(input: unknown): ValidationResult {
+  return validateLaidOut(input).result
+}
+
+/**
+ * `validate`, plus the geometry its story check laid out (when the spec has a story): the
+ * graph / sequence layout with change fields applied, before edge lengths and the timeline.
+ * `prepareScene` finishes it instead of laying the spec out again. Internal.
+ */
+export function validateLaidOut(input: unknown): { result: ValidationResult; base?: Scene } {
+  let base: Scene | undefined
+  const result = validateInner(input, (s) => (base = s))
+  return { result, ...(result.ok && base ? { base } : {}) }
+}
+
+function validateInner(input: unknown, keep: (scene: Scene) => void): ValidationResult {
   const c = new Collector()
   let value = input
   if (typeof input === "string") {
@@ -212,8 +230,13 @@ export function validate(input: unknown): ValidationResult {
     // Resolve ids and timing against the real layout.
     try {
       const scene = type === "sequence" ? layoutSequence(spec as SequenceSpec) : layoutGraph(spec as GraphSpec)
+      countLayout()
+      // Reserve the edge-length slot layout() fills before change fields, so a scene finished
+      // from this one (prepareScene) has the same key order; undefined reads as "no length".
+      for (const e of scene.edges) e.length = undefined
       applyChanges(scene, spec)
       c.diagnostics.push(...compileStory(scene, spec).diagnostics)
+      keep(scene)
     } catch (e) {
       c.error("story", `story could not be compiled: ${(e as Error).message}`)
     }
@@ -285,19 +308,21 @@ function validateStoryShape(c: Collector, raw: unknown): Spec["story"] | undefin
     c.error("story", `"story" must be an object or "auto"`, `{ "steps": [ { "reveal": ["api"] } ] } or "auto"`)
     return undefined
   }
-  unknownKeys(c, raw, new Set(["autoplay", "camera", "end", "motion", "pace", "steps", "spotlight", "rewind", "acts", "hud"]), "story")
+  unknownKeys(c, raw, new Set(["autoplay", "camera", "cameraTransition", "end", "motion", "pace", "steps", "spotlight", "rewind", "acts", "hud"]), "story")
   const acts = actsOf(c, raw.acts)
   const hud = hudOf(c, raw.hud)
   if (raw.spotlight !== undefined && typeof raw.spotlight !== "boolean" && raw.spotlight !== "veil") c.error("story.spotlight", `"spotlight" must be true, false or "veil"`, `"veil" dims everything outside the step's focus`)
   const rewind = oneOf(c, raw.rewind, ["tape", "glitch"] as const, "story.rewind", "story rewind")
   const motion = oneOf(c, raw.motion, ["full", "reduced", "system"] as const, "story.motion", "story motion")
   const camera = oneOf(c, raw.camera, ["follow", "fit"] as const, "story.camera", "story camera")
+  const cameraTransition = oneOf(c, raw.cameraTransition, ["spring", "continuous"] as const, "story.cameraTransition", "camera transition")
   const paceOk = raw.pace === undefined || (typeof raw.pace === "number" && Number.isFinite(raw.pace) && raw.pace >= 0 && raw.pace <= 10)
   if (!paceOk) c.error("story.pace", `"pace" must be a number from 0 to 10`, `1 = default reading holds, 0 = none, 1.5 = slower`)
   const opts = {
     ...(raw.autoplay === true ? { autoplay: true } : {}),
     ...(motion ? { motion } : {}),
     ...(camera ? { camera } : {}),
+    ...(cameraTransition ? { cameraTransition } : {}),
     ...(paceOk && typeof raw.pace === "number" ? { pace: raw.pace } : {}),
     ...(raw.spotlight === true ? { spotlight: true } : raw.spotlight === "veil" ? { spotlight: "veil" as const } : {}),
     ...(rewind ? { rewind } : {}),
@@ -323,7 +348,13 @@ function validateStoryShape(c: Collector, raw: unknown): Spec["story"] | undefin
     const p = `story.steps[${i}]`
     if (!isObj(s0)) return c.error(p, "step must be an object", `{ "at": "+0.3", "pulse": "a->b" }`)
     unknownKeys(c, s0, STEP_KEYS, p)
-    if (s0.at !== undefined && typeof s0.at !== "number" && typeof s0.at !== "string") c.error(`${p}.at`, `"at" must be seconds or "+x"`)
+    if (isObj(s0.at)) {
+      const a = s0.at
+      unknownKeys(c, a, new Set(["after", "on", "offset"]), `${p}.at`)
+      if (typeof a.after !== "string" || !a.after.trim()) c.error(`${p}.at.after`, `"after" must be the id of an earlier step`, `{ "after": "send", "on": "arrive" } (give that step an "id")`)
+      if (a.on !== undefined && !(STEP_EVENTS as readonly unknown[]).includes(a.on)) c.error(`${p}.at.on`, `unknown event ${JSON.stringify(a.on)}`, `use ${STEP_EVENTS.map((e) => `"${e}"`).join(", ")} (default "end")`)
+      if (a.offset !== undefined && !(typeof a.offset === "number" && Number.isFinite(a.offset) && Math.abs(a.offset) <= 600)) c.error(`${p}.at.offset`, `"offset" must be seconds from -600 to 600`)
+    } else if (s0.at !== undefined && typeof s0.at !== "number" && typeof s0.at !== "string") c.error(`${p}.at`, `"at" must be seconds, "+x" or { "after": "<step id>", "on": "start" | "arrive" | "end" }`)
     if (typeof s0.at === "number" && (s0.at < 0 || !Number.isFinite(s0.at))) c.error(`${p}.at`, `"at" must be >= 0`)
     const strList = (v: unknown, key: string) => {
       if (v === undefined) return

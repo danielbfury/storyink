@@ -4,8 +4,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { detectMermaid, fromMermaid } from "../core/mermaid/index.ts"
-import { renderHtml, renderSvg, toScene, type HtmlOptions } from "../core/render/index.tsx"
-import type { Scene } from "../core/scene.ts"
+import { isPreparedScene, prepareScene, renderHtml, renderSvg, toScene, type HtmlOptions, type PreparedScene } from "../core/render/index.tsx"
 import { actEndTime } from "../core/story/state.ts"
 import { closest } from "../core/suggest.ts"
 import { animatedSvg, type AnimatedSvgOptions } from "../core/render/smil.tsx"
@@ -13,6 +12,7 @@ import type { Spec } from "../core/spec.ts"
 import { validate, type Diagnostic } from "../core/validate.ts"
 import type { ThemeName } from "../theme/tokens.ts"
 
+export { prepareScene, isPreparedScene, type PreparedScene } from "../core/render/index.tsx"
 export { findBrowser, browserVersion, type Browser } from "./chrome.ts"
 export { gitDiff, defaultBranch, diffSetFrom, asDiffSet, diffSummary, diffSetJson, type GitDiffOptions } from "./git.ts"
 export { loadPage, looksLikePage, resolvePageFiles, writePage, type LoadPageResult } from "./page.ts"
@@ -49,25 +49,30 @@ export interface WriteResult {
   svg?: { path: string; bytes: number }
 }
 
-/** Render a spec to HTML and/or SVG files. Invalid specs write nothing. */
+/** Validate and lay out once, or reuse a `prepareScene` result as is. */
+const prepared = (input: unknown): PreparedScene => (isPreparedScene(input) ? input : prepareScene(input))
+
+/**
+ * Render a spec to HTML and/or SVG files. Invalid specs write nothing. `input` may be a
+ * `prepareScene` result (the scene is rendered as is; no second validation / layout).
+ */
 export function writeDiagram(
-  input: Spec | unknown,
+  input: Spec | PreparedScene | unknown,
   out: { html?: string; svg?: string; theme?: ThemeName; htmlOptions?: HtmlOptions; /** Act stories: the static SVG shows this act's settled end. */ act?: string },
 ): WriteResult {
-  const v = validate(input)
-  if (!v.ok || !v.spec) return { ok: false, diagnostics: v.diagnostics }
+  const v = prepared(input)
+  if (!v.ok || !v.spec || !v.scene) return { ok: false, diagnostics: v.diagnostics }
+  const scene = v.scene
   const res: WriteResult = { ok: true, diagnostics: v.diagnostics }
   if (out.html) {
-    const html = renderHtml(v.spec, { ...out.htmlOptions, ...(out.theme ? { theme: out.theme } : {}) })
+    const html = renderHtml(scene, { ...out.htmlOptions, ...(out.theme ? { theme: out.theme } : {}) })
     fs.mkdirSync(path.dirname(out.html), { recursive: true })
     fs.writeFileSync(out.html, html)
     res.html = { path: path.resolve(out.html), bytes: Buffer.byteLength(html) }
   }
   if (out.svg) {
     let t: number | undefined
-    let src: Spec | Scene = v.spec
     if (out.act) {
-      const scene = toScene(v.spec)
       const acts = scene.timeline?.acts
       t = scene.timeline ? actEndTime(scene.timeline, out.act) : undefined
       if (t === undefined) {
@@ -76,9 +81,8 @@ export function writeDiagram(
         res.diagnostics = [...res.diagnostics, { severity: "error", path: "act", message: `unknown act "${out.act}"`, hint: acts ? `${guess ? `did you mean "${guess}"? ` : ""}acts: ${acts.map((a) => a.id).join(", ")}` : "the story has no acts" }]
         return res
       }
-      src = scene
     }
-    const svg = renderSvg(src, { ...(out.theme ? { theme: out.theme } : {}), ...(t !== undefined ? { t } : {}) })
+    const svg = renderSvg(scene, { ...(out.theme ? { theme: out.theme } : {}), ...(t !== undefined ? { t } : {}) })
     fs.mkdirSync(path.dirname(out.svg), { recursive: true })
     fs.writeFileSync(out.svg, svg)
     res.svg = { path: path.resolve(out.svg), bytes: Buffer.byteLength(svg) }
@@ -137,20 +141,21 @@ export function pictureSnippet(light: string, dark: string, alt: string): string
  * (from `out` minus its .svg extension) and returns the `<picture>` snippet.
  */
 export function writeAnimatedSvg(
-  input: Spec | unknown,
+  input: Spec | PreparedScene | unknown,
   out: string,
   opts: Omit<AnimatedSvgOptions, "theme"> & { theme?: ThemeName | "both"; snippetBase?: string } = {},
 ): AnimatedWriteResult {
-  const v = validate(input)
-  if (!v.ok || !v.spec) return { ok: false, diagnostics: v.diagnostics, files: [], autoStory: false }
+  const v = prepared(input)
+  if (!v.ok || !v.spec || !v.scene) return { ok: false, diagnostics: v.diagnostics, files: [], autoStory: false }
+  // One scene for every theme; no story falls back to the auto story (as `animatedSvg` does).
+  const autoStory = !v.scene.timeline
+  const scene = autoStory ? toScene({ ...v.spec, story: "auto" }) : v.scene
   const themes: ThemeName[] = opts.theme === "both" ? ["light", "dark"] : [opts.theme ?? "light"]
   const stem = out.replace(/\.svg$/i, "")
   const files: AnimatedWriteResult["files"] = []
-  let autoStory = false
   for (const theme of themes) {
     const file = opts.theme === "both" ? `${stem}.${theme}.svg` : out
-    const r = animatedSvg(v.spec, { ...opts, theme })
-    autoStory = r.autoStory
+    const r = animatedSvg(scene, { ...opts, theme })
     fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true })
     fs.writeFileSync(file, r.svg)
     files.push({ path: path.resolve(file), theme, bytes: r.bytes })

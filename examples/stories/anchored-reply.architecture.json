@@ -1,0 +1,47 @@
+{
+  "$schema": "../../schema/storyink.schema.json",
+  "type": "architecture",
+  "title": "Reply when the request lands",
+  "subtitle": "Status, toast and reply are anchored on the request's arrival, not on hand-counted seconds",
+  "direction": "LR",
+  "nodes": [
+    { "id": "client", "kind": "client", "label": "browser" },
+    { "id": "api", "kind": "service", "label": "orders API", "detail": "idle" },
+    { "id": "db", "kind": "database", "label": "orders db" }
+  ],
+  "edges": [
+    { "from": "client", "to": "api" },
+    { "from": "api", "to": "db" }
+  ],
+  "story": {
+    "steps": [
+      {
+        "id": "send",
+        "caption": "The browser sends the order: *the label sets the pace*",
+        "pulse": { "edge": "client->api", "tone": "note", "label": "POST /orders {sku: 42, qty: 1}" }
+      },
+      {
+        "id": "work",
+        "at": { "after": "send", "on": "arrive" },
+        "status": { "id": "api", "to": "running" },
+        "set": { "id": "api", "detail": "writing order…", "tone": "warn" },
+        "pulse": { "edge": "api->db", "label": "INSERT order" }
+      },
+      {
+        "at": { "after": "send", "on": "arrive", "offset": 0.2 },
+        "toast": { "id": "recv", "near": "api", "title": "request received", "text": "order 42 queued", "tone": "note", "for": 2.4 }
+      },
+      {
+        "id": "reply",
+        "at": { "after": "work", "on": "arrive", "offset": 0.1 },
+        "status": { "id": "api", "to": "done" },
+        "set": { "id": "api", "detail": "201 created", "tone": "good" },
+        "pulse": { "edge": "client->api", "reverse": true, "tone": "good", "label": "201 Created" }
+      },
+      {
+        "caption": "Lengthen a label and the flight slows: *everything anchored on it follows*",
+        "highlight": "api"
+      }
+    ]
+  }
+}

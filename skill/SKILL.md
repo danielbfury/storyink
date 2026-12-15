@@ -161,7 +161,10 @@ Only when the user asks for an animated / story diagram. Add `"story"` to the sp
 ] }
 ```
 
-`at`: seconds or `"+x"` after the previous step ends. Reveal the target in the step *after* its
+`at`: seconds, `"+x"` after the previous step ends, or `{ "after": "<step id>", "on": "arrive" | "start" | "end", "offset": s }`
+to start on an earlier step's event (e.g. a status / toast / reply at a pulse's arrival; it follows
+when the label or pace changes). `storyink_inspect` (CLI `storyink inspect x.json`) shows the
+compiled step / pulse / beat times without a browser. Reveal the target in the step *after* its
 pulse (`"+0"`) so nothing appears before its cause. Counters live on nodes:
 `"counter": { "id": "hits", "label": "hits" }`. One visible change per step; captions short.
 
@@ -184,7 +187,8 @@ Loop: render, then `storyink_snapshot` with `sheet: "beats"` (CLI `--sheet beats
   `__storyink.steps` or beat sheets rather than hard-coded times.
 - On large diagrams the viewer's camera follows the story (readable zoom, pans step to step, fit
   at the end). To see what a reader sees mid-story, snapshot with `camera: "follow"` + `at`;
-  `"camera": "fit"` in `story` (or `camera` on `storyink_render`) turns it off.
+  `"camera": "fit"` in `story` (or `camera` on `storyink_render`) turns it off;
+  `"cameraTransition": "continuous"` keeps camera momentum across rapid →/← (viewer only).
 
 **Content steps** (rich nodes): `type` (code types by char, default 90/s, `cps`; rows by word),
 `set` (crossfade to new code/text; with `type` in the same step it types the new version),

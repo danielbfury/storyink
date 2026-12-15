@@ -30,7 +30,7 @@ import { diagramCss, fontFaceCss } from "./css.ts"
 import { dashedLook, Diagram } from "./Diagram.tsx"
 import { diffGeom } from "../layout/diffnode.ts"
 import { textWidth } from "../layout/measure.ts"
-import { isChangeScene, isOverlayScene, isRichScene, isStoryTextScene, isToneScene, toScene } from "./index.tsx"
+import { isChangeScene, isOverlayScene, isRichScene, isStoryTextScene, isToneScene, isPreparedScene, toScene } from "./index.tsx"
 import { tonePalette, toneInk, type Tone } from "../../theme/tones.ts"
 
 export interface AnimatedSvgOptions {
@@ -693,8 +693,10 @@ export function renderAnimatedSvg(spec: Spec | Scene | unknown, opts: AnimatedSv
 export function animatedSvg(spec: Spec | Scene | unknown, opts: AnimatedSvgOptions = {}): AnimatedSvgInfo {
   let scene = toScene(spec)
   let auto = false
-  if (!scene.timeline && typeof spec === "object" && spec !== null && !("viewBox" in spec)) {
-    scene = toScene({ ...(spec as Spec), story: "auto" })
+  // No story: a spec (or prepared spec) falls back to the auto story; a bare scene cannot.
+  const src = isPreparedScene(spec) ? spec.spec : spec
+  if (!scene.timeline && typeof src === "object" && src !== null && !("viewBox" in src)) {
+    scene = toScene({ ...(src as Spec), story: "auto" })
     auto = true
   }
   const theme = opts.theme ?? "light"

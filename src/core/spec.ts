@@ -245,10 +245,30 @@ export interface SetRef {
 }
 export type WireRef = string | { edge: string; duration?: number }
 
+/** The events of a step a later step can start from (`at: { after, on }`). */
+export const STEP_EVENTS = ["start", "arrive", "end"] as const
+export type StepEvent = (typeof STEP_EVENTS)[number]
+
+/**
+ * Event-relative start: `offset` seconds (default 0, may be negative) after an event of an
+ * earlier step with that explicit `id`, as compiled (after reading holds). `start` = the step's
+ * start; `arrive` = when its last pulse lands (the latest arrival of parallel pulses, delays
+ * included); `end` (default) = when its own events have settled (the step's end, before any
+ * reading hold).
+ */
+export interface StepAnchor {
+  after: string
+  on?: StepEvent
+  offset?: number
+}
+
 export interface StoryStep {
   id?: string
-  /** Seconds (absolute), or "+x" = x seconds after the previous step ends. Default "+0". */
-  at?: number | string
+  /**
+   * Seconds (absolute), "+x" = x seconds after the previous step ends (default "+0"), or an
+   * event of an earlier step (`StepAnchor`): `{ "after": "send", "on": "arrive", "offset": 0.1 }`.
+   */
+  at?: number | string | StepAnchor
   reveal?: string | string[]
   /** One pulse, or several in parallel. */
   pulse?: PulseRef | PulseRef[]
@@ -387,6 +407,13 @@ export interface Story {
    */
   camera?: StoryCamera
   /**
+   * How the live viewer's follow camera travels between steps (default "spring"): "spring" starts
+   * a Motion spring per move; "continuous" retargets one analytic spring so rapid → / ← / Play
+   * keep the camera's position and velocity (no restart from rest). Presentation only: frames,
+   * `#t=` / snapshot cameras and the SVG are identical. `#transition=` wins.
+   */
+  cameraTransition?: StoryCameraTransition
+  /**
    * Multiplier on the reading holds inserted after each beat (default 0.6; 0 = the pre-0.3.5
    * timing, 1 = the 0.3.5 holds, 1.5 = slower). Readers can change it in the viewer (Pauses). Holds only fill the gap between a beat settling and the next starting.
    */
@@ -405,6 +432,7 @@ export interface Story {
 
 export type StoryMotion = "full" | "reduced" | "system"
 export type StoryCamera = "follow" | "fit"
+export type StoryCameraTransition = "spring" | "continuous"
 export const STORY_MOTIONS = ["full", "reduced", "system"] as const
 
 export interface GraphGroup {

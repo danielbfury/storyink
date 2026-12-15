@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url"
 import type { ThemeName } from "../theme/tokens.ts"
 import type { Box } from "../core/scene.ts"
 import { browserVersion, findBrowser, type Browser } from "./chrome.ts"
+import { browserLaunches, hookExit, killTree, launchBrowser, live, type BrowserSession } from "./cdp.ts"
 import { beatTimes } from "../core/story/state.ts"
 import { recompilePace } from "../core/story/compile.ts"
 import type { Scene } from "../core/scene.ts"
@@ -172,40 +173,51 @@ interface RunResult {
   ms: number
 }
 
-/**
- * Run one browser process. Resolves when it exits, when stderr reports the
- * screenshot was written (Chrome 153 never exits afterwards, so it is
- * SIGKILLed), when `until` matches stdout, or after the hard timeout.
- */
-// Every live browser process; killed (whole process group) on exit or signals.
-const live = new Set<ReturnType<typeof spawn>>()
-function killTree(child: ReturnType<typeof spawn>) {
-  try {
-    if (child.pid && process.platform !== "win32") process.kill(-child.pid, "SIGKILL")
-    else child.kill("SIGKILL")
-  } catch {
-    try {
-      child.kill("SIGKILL")
-    } catch {}
-  }
-}
-let hooked = false
-function hookExit() {
-  if (hooked) return
-  hooked = true
-  process.on("exit", () => {
-    for (const c of live) killTree(c)
-  })
-  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
-    process.once(sig, () => {
-      for (const c of live) killTree(c)
-      process.exit(128 + (sig === "SIGINT" ? 2 : sig === "SIGTERM" ? 15 : 1))
-    })
-}
-
 /** Number of browser processes started by this module that are still running. */
 export const liveBrowsers = (): number => live.size
+export { browserLaunches }
 
+/**
+ * The invocation's browsers, one per device scale factor (a process flag): normally exactly one;
+ * `scale: 2` with previews / labelled sheets (captured at 1×) adds a second. Each is launched on
+ * first use, relaunched only if it died (crash / kill), and closed by `snapshot()` in a finally.
+ * Never shared between invocations.
+ */
+class LazyBrowsers {
+  private by = new Map<number, { s?: BrowserSession; starting?: Promise<BrowserSession> }>()
+  constructor(
+    private browser: Browser,
+    private timeoutMs: number,
+    private signal?: AbortSignal,
+  ) {}
+  get(dsf: number): Promise<BrowserSession> {
+    let e = this.by.get(dsf)
+    if (!e) this.by.set(dsf, (e = {}))
+    const slot = e
+    if (slot.s?.alive) return Promise.resolve(slot.s)
+    if (slot.starting) return slot.starting
+    const old = slot.s
+    slot.s = undefined
+    slot.starting = (async () => {
+      if (old) await old.close()
+      const s = await launchBrowser(this.browser, { timeoutMs: this.timeoutMs, signal: this.signal, flags: [`--force-device-scale-factor=${dsf}`] })
+      slot.s = s
+      return s
+    })().finally(() => (slot.starting = undefined))
+    return slot.starting
+  }
+  async close() {
+    const all = [...this.by.values()]
+    this.by.clear()
+    await Promise.all(all.map(async (e) => (e.s ?? (await e.starting?.catch(() => undefined)))?.close()))
+  }
+}
+
+/**
+ * One-shot browser process (`screenshotPage`). Resolves when it exits, when stderr reports the
+ * screenshot was written (Chrome 153 never exits afterwards, so it is SIGKILLed), when
+ * `untilStdout` matches, or after the hard timeout.
+ */
 function run(bin: string, args: string[], opts: { untilStdout?: RegExp; timeoutMs: number; signal?: AbortSignal }): Promise<RunResult> {
   hookExit()
   return new Promise((resolve) => {
@@ -261,10 +273,22 @@ export function ffmpegSheet(inputs: string[], out: string): boolean {
 
 const sha256 = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex")
 
-/** Screenshot a storyink HTML page in each theme (plus a contact sheet), lint it, and write a receipt. */
+/**
+ * Screenshot a storyink HTML page in each theme (plus a contact sheet), lint it, and write a receipt.
+ * One browser per call (fresh context + tab per capture), always closed before this resolves.
+ */
 export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Promise<SnapshotResult> {
   const browser = opts.browser ?? findBrowser()
   if (!browser) return { code: 2, error: "no Chrome/Chromium found (set STORYINK_CHROME)" }
+  const lazy = new LazyBrowsers(browser, opts.timeoutMs ?? HARD_TIMEOUT, opts.signal)
+  try {
+    return await snapshotWith(lazy, browser, htmlPath, opts)
+  } finally {
+    await lazy.close()
+  }
+}
+
+async function snapshotWith(lazy: LazyBrowsers, browser: Browser, htmlPath: string, opts: SnapshotOptions): Promise<SnapshotResult> {
   const abs = path.resolve(htmlPath)
   const html = fs.readFileSync(abs, "utf8")
   const pageFigs = readPageFigures(html)
@@ -277,7 +301,6 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
   /** `--figure`: every capture shows that figure alone, with the standalone chrome. */
   const solo = pageFigs && opts.figure ? `fig=${encodeURIComponent(opts.figure)}&solo=1&` : ""
   const scale = opts.scale ?? 1
-  const timeoutMs = opts.timeoutMs ?? HARD_TIMEOUT
   // Pages hydrate several figures: a longer virtual-time budget before the capture.
   const budget = opts.budgetMs ?? (pageFigs && !opts.figure ? 6000 : 3000)
   // Viewer header (kind line, serif title, optional subtitle, caption slot for stories).
@@ -303,6 +326,7 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
   const FW = Math.round(Math.max(500, opts.width ?? 1280))
   const url = (hash: string) => `${pathToFileURL(abs).href}#${solo}${hash}${pinPace !== undefined && tl ? `&pace=${pinPace}` : ""}`
 
+  /** Effective settings of every capture (receipt): launch flags + per-tab CDP emulation. */
   const baseFlags = [
     ...(browser.flavor === "chrome" ? ["--headless=new"] : []),
     "--no-first-run",
@@ -314,26 +338,35 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
     "--mute-audio",
     `--virtual-time-budget=${budget}`,
   ]
+  /** Receipt note: one browser per snapshot (per scale) over the DevTools pipe; the budget is applied per tab. */
+  const via = ["--remote-debugging-pipe", "--user-data-dir=<tmp, one browser per snapshot; fresh context + tab per capture>"]
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "storyink-chrome-"))
   let n = 0
-  const fresh = () => {
-    const d = path.join(tmpRoot, `p${n++}`)
-    fs.mkdirSync(d)
-    return `--user-data-dir=${d}`
-  }
-  const shoot = async (hash: string, png: string, w: number, h: number) => {
-    fs.rmSync(png, { force: true })
-    const args = [...baseFlags, fresh(), `--window-size=${w},${h}`, `--screenshot=${png}`, url(hash)]
-    let r = await run(browser.path, args, { timeoutMs, signal: opts.signal })
-    if ((!fs.existsSync(png) || fs.statSync(png).size === 0) && !opts.signal?.aborted) {
-      // Rare early exits of the headless shell: retry once with a fresh profile.
-      const retry = [...baseFlags, fresh(), `--window-size=${w},${h}`, `--screenshot=${png}`, url(hash)]
-      r = await run(browser.path, retry, { timeoutMs, signal: opts.signal })
+  /** One load in a fresh context + tab of the invocation's browser; retried once (relaunching if it died). */
+  const attempt = async <T>(what: string, dsf: number, f: (s: BrowserSession) => Promise<T>): Promise<T> => {
+    try {
+      return await f(await lazy.get(dsf))
+    } catch (e) {
+      if (opts.signal?.aborted) throw e
+      try {
+        return await f(await lazy.get(dsf))
+      } catch (e2) {
+        throw new Error(`${what} failed: ${(e2 as Error).message}`)
+      }
     }
-    if (!fs.existsSync(png) || fs.statSync(png).size === 0)
-      throw new Error(`screenshot failed (${r.ms} ms): ${r.stderr.split("\n").filter((l) => l.trim()).slice(-3).join(" | ")}`)
-    return r.ms
   }
+  const shootAt = async (u: string, file: string, w: number, h: number, dsf: number) => {
+    fs.rmSync(file, { force: true })
+    const t0 = performance.now()
+    await attempt("screenshot", dsf, async (s) => {
+      await s.screenshot({ url: u, file, width: w, height: h, budgetMs: budget })
+      if (!fs.existsSync(file) || fs.statSync(file).size === 0) throw new Error("empty capture")
+    })
+    return Math.round(performance.now() - t0)
+  }
+  const shoot = (hash: string, png: string, w: number, h: number) => shootAt(url(hash), png, w, h, scale)
+  /** The page's serialized DOM after the budget (what `--dump-dom` printed). */
+  const dumpDom = (hash: string, w: number, h: number) => attempt("DOM read", scale, (s) => s.dumpDom({ url: url(hash), width: w, height: h, budgetMs: budget }))
 
   const gates: Gate[] = []
   const captures: Capture[] = []
@@ -345,12 +378,8 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
 
   /** Measure a sheet page's laid-out height in-page (data-content-height). */
   const measure = async (hash: string, w: number): Promise<number | undefined> => {
-    const probe = await run(browser.path, [...baseFlags, fresh(), `--window-size=${w},900`, "--dump-dom", url(hash)], {
-      timeoutMs,
-      untilStdout: /<\/html>\s*$/,
-      signal: opts.signal,
-    })
-    const m = /<html[^>]*data-content-height="(\d+)"/.exec(probe.stdout)
+    const dom = await dumpDom(hash, w, 900)
+    const m = /<html[^>]*data-content-height="(\d+)"/.exec(dom)
     return m ? Number(m[1]) : undefined
   }
   /** Capture `hash` at w×h CSS px, scaled so the longest side ≤ maxSize, as JPEG within maxBytes. */
@@ -362,8 +391,7 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
       fs.rmSync(file, { force: true })
       const pw = Math.max(1, Math.floor(w * z))
       const ph = Math.max(1, Math.floor(h * z))
-      const args = [...baseFlags.filter((f) => !f.startsWith("--force-device-scale-factor")), "--force-device-scale-factor=1", fresh(), `--window-size=${pw},${ph}`, `--screenshot=${file}`, url(`${hash}&zoom=${z.toFixed(4)}`)]
-      await run(browser.path, args, { timeoutMs, signal: opts.signal })
+      await shootAt(url(`${hash}&zoom=${z.toFixed(4)}`), file, pw, ph, 1).catch(() => {})
       if (!fs.existsSync(file)) break
       size = { width: pw, height: ph }
       if (fs.statSync(file).size <= maxBytes) break
@@ -481,8 +509,8 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
       const probes = tl.steps.map((st) => +((st as { t0: number; t1: number }).t0 / 2 + (st as { t1: number }).t1 / 2).toFixed(3)).filter((_, i, a) => i % Math.max(1, Math.ceil(a.length / 3)) === 0)
       let inFlight = 0
       for (const pt of probes) {
-        const d = await run(browser.path, [...baseFlags, fresh(), `--window-size=${W},${H}`, "--dump-dom", url(`theme=${first.theme}&chrome=0&motion=reduced&t=${pt}`)], { timeoutMs, untilStdout: /<\/html>\s*$/, signal: opts.signal })
-        if (/data-si="pulse:/.test(d.stdout)) inFlight++
+        const d = await dumpDom(`theme=${first.theme}&chrome=0&motion=reduced&t=${pt}`, W, H)
+        if (/data-si="pulse:/.test(d)) inFlight++
       }
       gates.push({ name: "reduced=stepped", pass: inFlight === 0, detail: inFlight === 0 ? `reduced motion at t=${probes.join(",")}: settled steps, no pulse in flight` : `${inFlight} reduced frame(s) show a pulse in flight` })
     }
@@ -491,12 +519,8 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
       const bw = 1440
       for (const theme of themes) {
         // Measure the laid-out sheet in-page, then capture at exactly that height.
-        const probe = await run(browser.path, [...baseFlags, fresh(), `--window-size=${bw},900`, "--dump-dom", url(`theme=${theme}&chrome=0&sheet=beats`)], {
-          timeoutMs,
-          untilStdout: /<\/html>\s*$/,
-          signal: opts.signal,
-        })
-        const mh = /<html[^>]*data-content-height="(\d+)"/.exec(probe.stdout)
+        const probe = await dumpDom(`theme=${theme}&chrome=0&sheet=beats`, bw, 900)
+        const mh = /<html[^>]*data-content-height="(\d+)"/.exec(probe)
         const bh = mh ? Number(mh[1]) : 1800
         const png = path.join(outDir, `${base}.beats.${theme}.png`)
         const ms = await shoot(`theme=${theme}&chrome=0&sheet=beats`, png, bw, bh)
@@ -538,13 +562,9 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
     if (opts.preview) previews = await makePreviews()
 
     // Lint via --dump-dom.
-    const dom = await run(browser.path, [...baseFlags, fresh(), `--window-size=${W},${H}`, "--dump-dom", url(`theme=${themes[0]}&chrome=0${tq("end")}`)], {
-      timeoutMs,
-      untilStdout: /<\/html>\s*$/,
-      signal: opts.signal,
-    })
-    const lm = /<script type="application\/json" id="storyink-lint">([\s\S]*?)<\/script>/.exec(dom.stdout)
-    const ready = /<html[^>]*data-ready="1"/.test(dom.stdout)
+    const dom = await dumpDom(`theme=${themes[0]}&chrome=0${tq("end")}`, W, H)
+    const lm = /<script type="application\/json" id="storyink-lint">([\s\S]*?)<\/script>/.exec(dom)
+    const ready = /<html[^>]*data-ready="1"/.test(dom)
     gates.push({ name: "ready", pass: ready, detail: ready ? "hydrated, fonts ready" : "page never signalled ready" })
     if (lm) {
       lint = JSON.parse(lm[1])
@@ -560,7 +580,7 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
   const receipt: SnapshotReceipt = {
     html: abs,
     browser: { path: browser.path, version: browser.version ?? browserVersion(browser.path), flavor: browser.flavor, source: browser.source },
-    flags: [...baseFlags, "--user-data-dir=<fresh tmp>", `--window-size=${W},${H}`],
+    flags: [...baseFlags, ...via, `--window-size=${W},${H}`],
     captures,
     ...(sheetCap ? { sheet: sheetCap } : {}),
     ...(beatCaps.length ? { beats: beatCaps } : {}),
@@ -662,10 +682,10 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
         const r = await sheetShot(firstTheme.map((c, i) => ({ png: c.png, label: shots[i].label })), cols, cw, file)
         tprev.push({ path: file, width: r.w, height: r.h, bytes: fs.statSync(file).size, shows: `${firstTheme.length} ${opts.slides ? "slide" : "scrolly"} frames (${cols} columns), ${themes[0]}` })
       }
-      const dom = await run(browser!.path, [...baseFlags, fresh(), `--window-size=${shots[0].w},${shots[0].h}`, "--dump-dom", url(`theme=${themes[0]}&${shots[0].hash}`)], { timeoutMs, untilStdout: /<\/html>\s*$/, signal: opts.signal })
-      const ready = /<html[^>]*data-ready="1"/.test(dom.stdout)
+      const dom = await dumpDom(`theme=${themes[0]}&${shots[0].hash}`, shots[0].w, shots[0].h)
+      const ready = /<html[^>]*data-ready="1"/.test(dom)
       tgates.push({ name: "ready", pass: ready, detail: ready ? "page hydrated, fonts ready" : "page never signalled ready" })
-      const lm = /<script type="application\/json" id="storyink-lint">([\s\S]*?)<\/script>/.exec(dom.stdout)
+      const lm = /<script type="application\/json" id="storyink-lint">([\s\S]*?)<\/script>/.exec(dom)
       if (lm) {
         tlint = JSON.parse(lm[1])
         const l = tlint as { ok: boolean; figures?: Record<string, { issues: unknown[] }>; page?: { issues: unknown[] } }
@@ -680,7 +700,7 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
     const rc: SnapshotReceipt = {
       html: abs,
       browser: { path: browser!.path, version: browser!.version ?? browserVersion(browser!.path), flavor: browser!.flavor, source: browser!.source },
-      flags: [...baseFlags, "--user-data-dir=<fresh tmp>"],
+      flags: [...baseFlags, ...via],
       captures: tcaps,
       ...(sheets[0] ? { sheet: sheets[0] } : {}),
       ...(sheets.length > 1 ? { beats: sheets.slice(1) } : {}),
@@ -711,10 +731,10 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
     const f = path.join(tmpRoot, `sheet-${n++}.html`)
     fs.writeFileSync(f, page)
     fs.rmSync(out, { force: true })
-    const t0 = Date.now()
-    await run(browser!.path, [...baseFlags.filter((x) => !x.startsWith("--force-device-scale-factor")), "--force-device-scale-factor=1", fresh(), `--window-size=${w},${h}`, `--screenshot=${out}`, pathToFileURL(f).href], { timeoutMs, signal: opts.signal })
-    if (!fs.existsSync(out)) throw new Error(`sheet capture failed: ${out}`)
-    return { w, h, ms: Date.now() - t0 }
+    const ms = await shootAt(pathToFileURL(f).href, out, w, h, 1).catch((e: Error) => {
+      throw new Error(`sheet capture failed: ${out} (${e.message})`)
+    })
+    return { w, h, ms }
   }
 
   async function snapshotPage(): Promise<SnapshotResult> {
@@ -753,10 +773,10 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
           pprev.push({ path: file, ...r, shows: n === 1 ? `the whole page, ${themes[0]}` : `page part ${k + 1}/${n} (from y=${k * ph}), ${themes[0]}` })
         }
       }
-      const dom = await run(browser!.path, [...baseFlags, fresh(), `--window-size=${PW},900`, "--dump-dom", url(`theme=${themes[0]}${fq}`)], { timeoutMs, untilStdout: /<\/html>\s*$/, signal: opts.signal })
-      const ready = /<html[^>]*data-ready="1"/.test(dom.stdout)
+      const dom = await dumpDom(`theme=${themes[0]}${fq}`, PW, 900)
+      const ready = /<html[^>]*data-ready="1"/.test(dom)
       pgates.push({ name: "ready", pass: ready, detail: ready ? `${Object.keys(pageFigs!).length} figure(s) hydrated, fonts ready` : "page never signalled ready" })
-      const lm = /<script type="application\/json" id="storyink-lint">([\s\S]*?)<\/script>/.exec(dom.stdout)
+      const lm = /<script type="application\/json" id="storyink-lint">([\s\S]*?)<\/script>/.exec(dom)
       if (lm) {
         plint = JSON.parse(lm[1])
         const l = plint as { ok: boolean; figures?: Record<string, { ok: boolean; issues: unknown[] }>; page?: { issues: unknown[] } }
@@ -771,7 +791,7 @@ export async function snapshot(htmlPath: string, opts: SnapshotOptions = {}): Pr
     const rc: SnapshotReceipt = {
       html: abs,
       browser: { path: browser!.path, version: browser!.version ?? browserVersion(browser!.path), flavor: browser!.flavor, source: browser!.source },
-      flags: [...baseFlags, "--user-data-dir=<fresh tmp>", `--window-size=${PW},<page height>`],
+      flags: [...baseFlags, ...via, `--window-size=${PW},<page height>`],
       captures: pcaps,
       ...(pprev.length ? { previews: pprev } : {}),
       page: { figures: Object.keys(pageFigs!), width: PW, height: PH },
