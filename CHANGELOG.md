@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 - **Velocity-preserving follow camera (opt-in)** — `story.cameraTransition: "continuous"` (or
   `#transition=continuous`) drives the live follow camera with one analytic critically damped
